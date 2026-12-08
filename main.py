@@ -1,6 +1,8 @@
 import os
 import time
 import math
+import copy
+import shutil
 import logging
 import asyncio
 import json
@@ -20,10 +22,25 @@ from telegram.ext import (
     filters
 )
 
+# (اختياري) مكتبة Telethon: تُستخدم فقط لميزة «تاغ الكل» لجلب قائمة أعضاء المجموعة كاملة عبر MTProto.
+# إن لم تكن مثبّتة أو لم تُضبط المتغيرات أدناه يعمل البوت كالمعتاد بالاعتماد على سجل الأعضاء.
+try:
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    TELETHON_AVAILABLE = True
+except Exception:
+    TelegramClient = None
+    StringSession = None
+    TELETHON_AVAILABLE = False
+
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
+# بيانات MTProto (اختيارية) من https://my.telegram.org  ← API development tools
+TG_API_ID = os.environ.get("TG_API_ID")
+TG_API_HASH = os.environ.get("TG_API_HASH")
 INITIAL_ADMINS = [1611988598, 7065061464]
 DATA_FILE = "bot_data.json"
 ACTIVITY_FILE = "member_activity.json"
+DATA_BACKUP_FILE = "bot_data.before_group_settings.json"
 
 # توقيت الجزائر (UTC+1 بدون توقيت صيفي) يُستخدم في الإشعارات فقط
 LOCAL_TZ = timezone(timedelta(hours=1))
@@ -31,6 +48,10 @@ LOCAL_TZ = timezone(timedelta(hours=1))
 # حالات الانتظار الخاصة بلوحة تحكم المشرفين
 WAITING_STATES = {}
 TEMP_BROADCAST = {}
+
+# المجموعة التي اختارها المشرف حالياً في لوحة التحكم (وقتي، غير محفوظ).
+# {user_id: group_id(str)} — يُعاد التحقق من صلاحية المشرف عليها مع كل إجراء.
+CURRENT_GROUP = {}
 
 # تتبّع وقتي (غير محفوظ) لنداءات الاستغاثة داخل كل مجموعة
 # {chat_id: {"count": int, "callers": [names]}}
@@ -60,8 +81,11 @@ TAG_PENDING = {}
 TAG_JOB_SEQ = {"n": 0}
 # مشرفون ناداوا البوت وننتظر منهم كتابة رسالة التاغ: {(chat_id, user_id): {...}}
 TAG_AWAIT = {}
-# ذاكرة مؤقتة لإعدادات النداء حتى لا نقرأ الملف مع كل رسالة في المجموعة
-TAG_CFG_CACHE = {"mtime": None, "calls": None, "require_mention": False}
+# ذاكرة مؤقتة لملف البيانات حتى لا نقرأ الملف مع كل رسالة في المجموعة (لقراءة إعدادات النداء)
+TAG_CFG_CACHE = {"mtime": None, "data": None}
+
+# عميل MTProto (اختياري) لميزة «تاغ الكل»
+MTPROTO = {"client": None, "lock": None, "failed": False}
 
 logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
@@ -141,7 +165,28 @@ def forget_member(chat_id, user_id):
         ACTIVITY_STATE["dirty"] = True
 
 
+def merge_members_into_registry(chat_id, mapping):
+    """
+    يدمج قائمة أعضاء {user_id: name} في سجل المجموعة دون المساس بوقت آخر رسالة لمن هم مسجّلون مسبقاً
+    (يُستخدم عند مزامنة الأعضاء عبر MTProto لميزة «تاغ الكل»). يعيد عدد الأعضاء الجدد المضافين.
+    """
+    grp = MEMBER_ACTIVITY.setdefault(str(chat_id), {})
+    added = 0
+    for uid, name in mapping.items():
+        uid = str(uid)
+        rec = grp.get(uid)
+        if rec is None:
+            grp[uid] = {"n": (name or "عضو")[:40], "t": 0}
+            added += 1
+        elif not rec.get("n") and name:
+            rec["n"] = name[:40]
+    if added:
+        ACTIVITY_STATE["dirty"] = True
+    return added
+
+
 # الإعدادات الافتراضية للميزات الجديدة (تُدمج تلقائياً مع أي بيانات قديمة دون التأثير عليها)
+# ملاحظة: مفتاحا notify_join_leave و group_welcome يخصّان المالك (إشعارات إضافة/إخراج البوت) ويبقيان عامّين.
 DEFAULT_SETTINGS = {
     "notify_join_leave": True,    # إشعار المطور عند إضافة/إخراج البوت من أي مجموعة
     "group_welcome": True,        # رسالة ترحيب وتعليمات داخل المجموعة عند إضافة البوت
@@ -153,6 +198,18 @@ DEFAULT_SETTINGS = {
     "block_premium_stickers": True  # حذف الملصقات المتحركة/الفيديو الشبيه بالملصق من أصحاب الحسابات المميزة
 }
 
+# الإعدادات التي أصبحت مستقلة لكل مجموعة (تُخزَّن داخل group_settings[group_id]["settings"])
+GROUP_SETTINGS_DEFAULTS = {
+    "clean_service": False,
+    "strikes_enabled": False,
+    "strikes_limit": 3,
+    "strikes_minutes": 10,
+    "block_whispers": True,
+    "block_premium_stickers": True
+}
+# الإعدادات العامة الخاصة بالمالك فقط (إشعارات إضافة/إخراج البوت)
+GLOBAL_SETTINGS_KEYS = ("notify_join_leave", "group_welcome")
+
 # أوامر مسح الرسائل الافتراضية (يمكن للمشرف إضافة أوامر أخرى من لوحة التحكم)
 # الصيغة: <الأمر> <العدد>  مثال: مسح 100  أو  بوت امسح 100
 DEFAULT_PURGE_COMMANDS = ["مسح", "امسح", "بوت مسح", "بوت امسح"]
@@ -163,9 +220,11 @@ PURGE_MAX_COUNT = 5000
 # === إعدادات التاغ الجماعي ===
 TAG_BATCH_SIZE = 10          # عدد الأعضاء في كل رسالة
 TAG_BATCH_DELAY = 2.5        # الفاصل بين كل رسالتين (ثوانٍ) لتفادي حدود تيليجرام
+TAG_SEND_RETRIES = 5         # عدد محاولات إعادة الإرسال عند خطأ 429 (RetryAfter)
 DEFAULT_TAG_MESSAGE = "📢 نداء لأعضاء المجموعة"
 TAG_MESSAGE_MAX_LEN = 500
 TAG_PENDING_TTL = 900        # مدة صلاحية قائمة الاختيار (ثوانٍ)
+MTPROTO_FETCH_TIMEOUT = 120  # أقصى مدة لجلب الأعضاء عبر MTProto (ثوانٍ)
 
 # (المفتاح، عدد الأيام، نص الزر)
 TAG_PERIODS = [
@@ -174,13 +233,14 @@ TAG_PERIODS = [
     ("30", 30, "🗓️ آخر 30 يوماً"),
     ("60", 60, "📆 آخر 60 يوماً"),
 ]
-TAG_PERIOD_DAYS = {"7": 7, "20": 20, "30": 30, "60": 60, "all": None}
+TAG_PERIOD_DAYS = {"7": 7, "20": 20, "30": 30, "60": 60, "all": None, "everyone": None}
 TAG_PERIOD_LABELS = {
     "7": "آخر 7 أيام (أسبوع)",
     "20": "آخر 20 يوماً",
     "30": "آخر 30 يوماً (شهر)",
     "60": "آخر 60 يوماً (شهران)",
     "all": "الجميع بدون استثناء",
+    "everyone": "تاغ الكل (كل أعضاء المجموعة)",
 }
 
 # كلمات نداء التاغ الافتراضية (يمكن تغييرها من لوحة المشرفين ← إعدادات منادات التاغ)
@@ -230,14 +290,120 @@ NON_ADMIN_SPAM_TEXT = (
     "شكراً لتفهمك 🙏"
 )
 
+NO_PERMISSION_TEXT = (
+    "⛔ **ليس لديك صلاحية إدارة هذه المجموعة/القناة.**\n\n"
+    "لا يمكنك تعديل إعدادات أو الإذاعة إلى مكان لست مشرفاً فيه. لم يتم تطبيق أي تغيير."
+)
+
 
 # === 1. إدارة قاعدة البيانات ===
+def default_group_config():
+    """الإعدادات المستقلة لكل مجموعة (القيم الافتراضية لأي مجموعة جديدة)."""
+    return {
+        "emojis": ["😂", "🤣", "💩"],
+        "words": [],
+        "banned_links": [],
+        "block_all_links": False,
+        "block_stickers": False,
+        "block_animated_stickers": False,
+        "silent_mode": {
+            "enabled": False,
+            "start_time": "22:00",
+            "end_time": "07:00",
+            "until_timestamp": 0,
+            "custom_message": "🔇 المجموعة الآن في الوضع الصامت. الكتابة مقتصرة على المشرفين فقط."
+        },
+        "rescue_mode": {
+            "enabled": False,
+            "keyword": "بوت مراقبة",
+            "threshold": 3,
+            "duration_minutes": 30,
+            "message": "⚠️ نداء الاستغاثة يدل على وجود مخالفة أو نزاع داخل المجموعة، الرجاء الانتظار حتى وصول المشرفين."
+        },
+        "settings": dict(GROUP_SETTINGS_DEFAULTS),
+        "purge_commands": list(DEFAULT_PURGE_COMMANDS),
+        "allowed_inline_bots": [],
+        "tag_calls": list(DEFAULT_TAG_CALLS),
+        "tag_require_mention": False
+    }
+
+
+def legacy_group_config(data, gid):
+    """
+    يبني إعدادات مجموعة من الإعدادات العامة القديمة (للترحيل الآمن):
+    كل مجموعة موجودة تبدأ بنسخة من الإعدادات العامة الحالية حتى لا يتغير أي سلوك بعد التحديث.
+    الوضع الصامت ونداء الاستغاثة كانا يعملان على «المجموعة المستهدفة» فقط، لذلك يبقى التفعيل
+    على تلك المجموعة وحدها، وتحصل بقية المجموعات على نفس القيم لكن معطّلة.
+    """
+    cfg = default_group_config()
+    for key in ("emojis", "words", "banned_links", "purge_commands", "allowed_inline_bots", "tag_calls"):
+        if isinstance(data.get(key), list):
+            cfg[key] = copy.deepcopy(data[key])
+    for key in ("block_all_links", "block_stickers", "block_animated_stickers", "tag_require_mention"):
+        if key in data:
+            cfg[key] = bool(data[key])
+
+    old_silent = data.get("silent_mode") or {}
+    for key in cfg["silent_mode"]:
+        if key in old_silent:
+            cfg["silent_mode"][key] = copy.deepcopy(old_silent[key])
+    if str(old_silent.get("target_group")) != str(gid):
+        cfg["silent_mode"]["enabled"] = False
+        cfg["silent_mode"]["until_timestamp"] = 0
+
+    old_rescue = data.get("rescue_mode") or {}
+    for key in cfg["rescue_mode"]:
+        if key in old_rescue:
+            cfg["rescue_mode"][key] = copy.deepcopy(old_rescue[key])
+    if str(old_rescue.get("target_group")) != str(gid):
+        cfg["rescue_mode"]["enabled"] = False
+
+    old_settings = data.get("settings") or {}
+    for key in GROUP_SETTINGS_DEFAULTS:
+        if key in old_settings:
+            cfg["settings"][key] = old_settings[key]
+    return cfg
+
+
+def migrate_group_settings(data):
+    """ترحيل لمرة واحدة: ينسخ الإعدادات العامة الحالية كقيم ابتدائية لكل مجموعة موجودة (دون حذف أي بيانات قديمة)."""
+    if data.get("group_settings_migrated"):
+        return
+    gs = data.setdefault("group_settings", {})
+    for gid in list(data.get("groups", {}).keys()):
+        if gid not in gs:
+            gs[gid] = legacy_group_config(data, gid)
+    data["group_settings_migrated"] = True
+
+
+def ensure_group_cfg(data, gid):
+    """يعيد إعدادات المجموعة (ينشئها بالقيم الافتراضية إن لم توجد، ويكمل أي مفاتيح ناقصة). التعديل عليها يتم داخل data نفسه."""
+    gs = data.setdefault("group_settings", {})
+    key = str(gid)
+    cfg = gs.get(key)
+    defaults = default_group_config()
+    if not isinstance(cfg, dict):
+        gs[key] = defaults
+        return gs[key]
+    for k, v in defaults.items():
+        if k not in cfg:
+            cfg[k] = v
+        elif isinstance(v, dict):
+            if not isinstance(cfg[k], dict):
+                cfg[k] = v
+            else:
+                for sub_k, sub_v in v.items():
+                    cfg[k].setdefault(sub_k, sub_v)
+    return cfg
+
+
 def default_data():
     return {
         "groups": {},
         # القنوات المسجّلة للإذاعة (المفتاح = معرّف القناة كنص)
         "channels": {},
         # كلمات نداء التاغ (قابلة للتغيير من لوحة المشرفين) + اشتراط منشن البوت قبل الكلمة
+        # (قيم عامة قديمة؛ الإعدادات الفعلية أصبحت لكل مجموعة داخل group_settings)
         "tag_calls": list(DEFAULT_TAG_CALLS),
         "tag_require_mention": False,
         "users": [],
@@ -277,7 +443,10 @@ def default_data():
         # أوامر مسح الرسائل (قابلة للتعديل من لوحة المشرفين)
         "purge_commands": list(DEFAULT_PURGE_COMMANDS),
         # بوتات الإنلاين المسموح لها بالإرسال رغم منع الهمسات (يوزرات بدون @ وبأحرف صغيرة)
-        "allowed_inline_bots": []
+        "allowed_inline_bots": [],
+        # إعدادات مستقلة لكل مجموعة: المفتاح = group_id (str) → default_group_config()
+        "group_settings": {},
+        "group_settings_migrated": True
     }
 
 
@@ -339,6 +508,11 @@ def load_data():
                 data.setdefault("purge_commands", list(DEFAULT_PURGE_COMMANDS))
                 data.setdefault("allowed_inline_bots", [])
 
+                # إعدادات كل مجموعة على حدة + الترحيل الآمن من الإعدادات العامة القديمة
+                if not isinstance(data.get("group_settings"), dict):
+                    data["group_settings"] = {}
+                migrate_group_settings(data)
+
                 return data
         except Exception:
             pass
@@ -348,11 +522,35 @@ def load_data():
 def save_data(data):
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+    invalidate_tag_cfg()
+
+
+def migrate_on_startup():
+    """
+    عند أول تشغيل بعد التحديث: ينسخ ملف البيانات القديم احتياطياً (مرة واحدة فقط) ثم يحفظ نسخة مُرحَّلة
+    تحتوي إعدادات مستقلة لكل مجموعة. لا يُحذف أي من البيانات القديمة.
+    """
+    try:
+        if os.path.exists(DATA_FILE):
+            with open(DATA_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict) and not raw.get("group_settings_migrated"):
+                if not os.path.exists(DATA_BACKUP_FILE):
+                    shutil.copyfile(DATA_FILE, DATA_BACKUP_FILE)
+                    logging.info("تم إنشاء نسخة احتياطية قبل ترحيل إعدادات المجموعات: %s", DATA_BACKUP_FILE)
+        save_data(load_data())
+    except Exception:
+        logging.exception("فشل ترحيل إعدادات المجموعات عند بدء التشغيل")
 
 
 def is_bot_admin(user_id):
     data = load_data()
     return user_id in data.get("admins", [])
+
+
+def is_main_admin(user_id):
+    """المشرف الرئيسي (المالك): الوحيد الذي يصل إلى كل المجموعات ويضيف مشرفين جدداً."""
+    return user_id in INITIAL_ADMINS
 
 
 async def is_group_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int) -> bool:
@@ -378,11 +576,54 @@ async def is_real_group_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int, 
         return False
 
 
+async def can_manage_group(context: ContextTypes.DEFAULT_TYPE, user_id: int, chat_id) -> bool:
+    """
+    فحص الصلاحية الإلزامي لأي إعداد/إذاعة على مجموعة أو قناة:
+    • المشرف الرئيسي: مسموح له بكل شيء.
+    • مشرف البوت العادي: يجب أن يكون مشرفاً فعلياً في تلك المجموعة (فحص حي عبر getChatMember).
+    • أي شخص آخر: مرفوض.
+    """
+    if is_main_admin(user_id):
+        return True
+    if not is_bot_admin(user_id):
+        return False
+    try:
+        cid = int(chat_id)
+    except (TypeError, ValueError):
+        return False
+    return await is_real_group_admin(context, cid, user_id)
+
+
+async def filter_manageable(context: ContextTypes.DEFAULT_TYPE, user_id: int, mapping):
+    """
+    يفلتر قاموساً {id: title} ويُبقي فقط ما يملك المستخدم صلاحية إدارته (فحص حي لكل مجموعة/قناة).
+    المشرف الرئيسي يرى الكل. الأخطاء (البوت أُخرج/لا صلاحيات) تُعامَل كرفض دون أن يتعطل شيء.
+    """
+    mapping = dict(mapping or {})
+    if is_main_admin(user_id):
+        return mapping
+    if not is_bot_admin(user_id):
+        return {}
+
+    sem = asyncio.Semaphore(10)
+
+    async def check(gid):
+        async with sem:
+            try:
+                return gid, await is_real_group_admin(context, int(gid), user_id)
+            except Exception:
+                return gid, False
+
+    results = await asyncio.gather(*[check(g) for g in mapping]) if mapping else []
+    return {g: mapping[g] for g, ok in results if ok}
+
+
 def register_group(chat_id, title):
     data = load_data()
     chat_id_str = str(chat_id)
     if chat_id_str not in data["groups"] or data["groups"][chat_id_str] != title:
         data["groups"][chat_id_str] = title
+        ensure_group_cfg(data, chat_id_str)
         save_data(data)
 
 
@@ -560,7 +801,7 @@ def normalize_text_spaces(text):
 
 
 def get_purge_commands(data):
-    """يعيد قائمة أوامر المسح الحالية (أو الافتراضية إن كانت فارغة/تالفة)."""
+    """يعيد قائمة أوامر المسح الحالية (أو الافتراضية إن كانت فارغة/تالفة). يقبل بيانات عامة أو إعدادات مجموعة."""
     cmds = data.get("purge_commands")
     if not isinstance(cmds, list) or not cmds:
         return list(DEFAULT_PURGE_COMMANDS)
@@ -651,12 +892,78 @@ async def delete_message_ids(context: ContextTypes.DEFAULT_TYPE, chat_id: int, i
 
 
 # === 4. القوائم واللوحات ===
-def get_main_admin_keyboard():
+# ---------- نطاق المجموعة: كل زر داخل لوحة إعدادات مجموعة يحمل معرّفها بالشكل G<id>|<الإجراء> ----------
+# أزرار لا تُربط بمجموعة (تعود للقائمة الرئيسية العامة)
+UNSCOPED_CALLBACKS = {"main_menu"}
+
+# الإجراءات التي تتطلب مجموعة محددة (إعدادات خاصة بكل مجموعة)
+SCOPED_PREFIXES = (
+    "manage_settings", "cfg_",
+    "manage_inline_bots", "inline_bot_",
+    "manage_purge", "purge_",
+    "manage_tag_calls", "tcall_",
+    "manage_silent", "toggle_silent", "silent_durations", "dur_", "set_silent_schedule", "edit_silent_msg",
+    "manage_rescue", "rescue_",
+    "manage_words", "add_word", "clear_words",
+    "manage_emojis", "add_emoji", "clear_emojis",
+    "manage_links", "toggle_block_all_links", "add_link", "clear_links",
+    "manage_stickers", "toggle_block_stickers", "toggle_block_animated",
+)
+
+# الإجراءات التي تُفتح من القائمة الرئيسية: تبدأ بسؤال المشرف عن المجموعة المراد ضبطها
+SCOPE_ENTRY_ACTIONS = {
+    "manage_settings", "manage_silent", "manage_rescue", "manage_words", "manage_emojis",
+    "manage_links", "manage_stickers", "manage_purge", "manage_tag_calls",
+}
+
+# بادئات إجراءات الاشتراك الإجباري التي تحمل معرّف المجموعة في نهايتها (الأطول أولاً)
+FS_GID_PREFIXES = (
+    "fs_delete_confirm_", "fs_delete_", "fs_new_group_", "fs_manage_", "fs_toggle_",
+    "fs_disable_", "fs_edit_channel_",
+)
+
+
+def is_scoped_action(action):
+    return any(action.startswith(p) for p in SCOPED_PREFIXES)
+
+
+def fs_gid_from_action(action):
+    for prefix in FS_GID_PREFIXES:
+        if action.startswith(prefix):
+            return action[len(prefix):]
+    return None
+
+
+def scope_kb(markup, gid):
+    """يُلحق معرّف المجموعة بكل أزرار callback في اللوحة (عدا الأزرار العامة مثل main_menu)."""
+    if markup is None:
+        return None
+    rows = []
+    for row in markup.inline_keyboard:
+        new_row = []
+        for b in row:
+            cb = getattr(b, "callback_data", None)
+            if cb and cb not in UNSCOPED_CALLBACKS:
+                new_row.append(InlineKeyboardButton(b.text, callback_data=f"G{gid}|{cb}"))
+            else:
+                new_row.append(b)
+        rows.append(new_row)
+    return InlineKeyboardMarkup(rows)
+
+
+def group_header(data, gid):
+    """سطر يوضّح اسم المجموعة التي تُضبط إعداداتها حالياً."""
+    title = data.get("groups", {}).get(str(gid), f"#{gid}")
+    return f"👥 **المجموعة:** {escape_markdown(title)}\n\n"
+
+
+def get_main_admin_keyboard(is_main=True):
     keyboard = [
-        [InlineKeyboardButton("📢 إذاعة عامة للمجموعات", callback_data="bc_all"),
-         InlineKeyboardButton("🎯 إذاعة مخصصة لمجموعة", callback_data="bc_single_select")],
-        [InlineKeyboardButton("👤 إذاعة للمستخدمين (خاص)", callback_data="bc_users"),
-         InlineKeyboardButton("📡 إذاعة للقنوات", callback_data="bc_channels")],
+        [InlineKeyboardButton("📣 إذاعة (اختيار الهدف)", callback_data="bc_start")],
+    ]
+    if is_main:
+        keyboard.append([InlineKeyboardButton("👤 إذاعة للمستخدمين (خاص)", callback_data="bc_users")])
+    keyboard += [
         [InlineKeyboardButton("📊 الإحصائيات وسجل المجموعات", callback_data="show_stats")],
         [InlineKeyboardButton("🔇 إدارة الوضع الصامت", callback_data="manage_silent")],
         [InlineKeyboardButton("🆘 نداء الاستغاثة", callback_data="manage_rescue")],
@@ -665,7 +972,10 @@ def get_main_admin_keyboard():
         [InlineKeyboardButton("🏷️ إعدادات منادات التاغ", callback_data="manage_tag_calls")],
         [InlineKeyboardButton("⚙️ الإشعارات والحماية المتقدمة", callback_data="manage_settings")],
         [InlineKeyboardButton("📖 دليل أوامر الإشراف", callback_data="show_cmd_help")],
-        [InlineKeyboardButton("👤 إضافة مشرف جديد", callback_data="add_admin")],
+    ]
+    if is_main:
+        keyboard.append([InlineKeyboardButton("👤 إضافة مشرف جديد", callback_data="add_admin")])
+    keyboard += [
         [InlineKeyboardButton("⛔ الكلمات المحظورة", callback_data="manage_words"),
          InlineKeyboardButton("😀 الإيموجيات المحظورة", callback_data="manage_emojis")],
         [InlineKeyboardButton("🔗 الروابط المحظورة", callback_data="manage_links"),
@@ -674,15 +984,12 @@ def get_main_admin_keyboard():
     return InlineKeyboardMarkup(keyboard)
 
 
-def get_silent_keyboard(data):
-    silent_info = data.get("silent_mode", {})
+def get_silent_keyboard(cfg):
+    silent_info = cfg.get("silent_mode", {})
     status = "🟢 مفعل" if silent_info.get("enabled") else "🔴 معطل"
-    target = silent_info.get("target_group")
-    target_name = data.get("groups", {}).get(str(target), "لم يتم التحديد ❌") if target else "لم يتم التحديد ❌"
 
     keyboard = [
         [InlineKeyboardButton(f"الحالة الحالية: {status}", callback_data="toggle_silent")],
-        [InlineKeyboardButton(f"🎯 المجموعة المستهدفة: {target_name}", callback_data="silent_select_target")],
         [InlineKeyboardButton("⏱️ وضع مدة مؤقتة جاهزة", callback_data="silent_durations")],
         [InlineKeyboardButton("⏰ ضبط توقيت يومي (من/إلى)", callback_data="set_silent_schedule")],
         [InlineKeyboardButton("✏️ تعديل الرسالة التوضيحية", callback_data="edit_silent_msg")],
@@ -721,7 +1028,7 @@ def get_send_choice_keyboard():
     return InlineKeyboardMarkup(keyboard)
 
 
-def get_send_choice_text(bc_type):
+def get_send_choice_text(bc_type, target_desc=None):
     if bc_type == "users":
         pin_note = (
             "📌 **مع التثبيت:** تُثبَّت الرسالة داخل محادثة كل مستخدم مع البوت "
@@ -737,7 +1044,9 @@ def get_send_choice_text(bc_type):
             "📌 **مع التثبيت:** تُثبَّت الرسالة في كل مجموعة. يتطلب ذلك أن يملك البوت صلاحية "
             "«تثبيت الرسائل»، وإلا تُرسل الرسالة عادية ويظهر ذلك في التقرير."
         )
+    target_line = f"🎯 **الهدف:** {escape_markdown(target_desc)}\n\n" if target_desc else ""
     return (
+        f"{target_line}"
         "📮 **الخطوة الأخيرة: كيف تريد إرسال الإذاعة؟**\n\n"
         "📨 **إرسال عادي:** تصل الرسالة دون تثبيت.\n\n"
         f"{pin_note}"
@@ -760,7 +1069,7 @@ async def show_send_choice(message, user_id, reply_markup, as_new=False):
 
     data_bc["markup"] = reply_markup
     WAITING_STATES[user_id] = "ask_send_choice"
-    text = get_send_choice_text(data_bc.get("type", ""))
+    text = get_send_choice_text(data_bc.get("type", ""), data_bc.get("target_desc"))
     if as_new:
         await safe_reply_text(message, text, reply_markup=get_send_choice_keyboard())
     else:
@@ -782,15 +1091,21 @@ def get_groups_selection_keyboard(bot_data, callback_prefix, back_target="main_m
     return InlineKeyboardMarkup(keyboard)
 
 
-def get_rescue_keyboard(data):
-    r = data.get("rescue_mode", {})
+def get_group_chooser_keyboard(groups, action):
+    """لوحة اختيار المجموعة المراد ضبط إعداداتها (تعرض فقط المجموعات التي يديرها المشرف فعلاً)."""
+    keyboard = []
+    for g_id, g_title in groups.items():
+        keyboard.append([InlineKeyboardButton(f"👥 {g_title}", callback_data=f"G{g_id}|{action}")])
+    keyboard.append([InlineKeyboardButton("🔙 رجوع", callback_data="main_menu")])
+    return InlineKeyboardMarkup(keyboard)
+
+
+def get_rescue_keyboard(cfg):
+    r = cfg.get("rescue_mode", {})
     status = "🟢 مفعل" if r.get("enabled") else "🔴 معطل"
-    target = r.get("target_group")
-    target_name = data.get("groups", {}).get(str(target), "لم يتم التحديد ❌") if target else "لم يتم التحديد ❌"
 
     keyboard = [
         [InlineKeyboardButton(f"الحالة الحالية: {status}", callback_data="rescue_toggle")],
-        [InlineKeyboardButton(f"🎯 المجموعة المستهدفة: {target_name}", callback_data="rescue_select_target")],
         [InlineKeyboardButton(f"🗣️ كلمة النداء: {r.get('keyword')}", callback_data="rescue_set_keyword")],
         [InlineKeyboardButton(f"🔢 عدد النداءات: {r.get('threshold')}", callback_data="rescue_set_threshold")],
         [InlineKeyboardButton(f"⏱️ مدة الصمت: {r.get('duration_minutes')} دقيقة", callback_data="rescue_set_duration")],
@@ -800,8 +1115,8 @@ def get_rescue_keyboard(data):
     return InlineKeyboardMarkup(keyboard)
 
 
-def get_links_keyboard(data):
-    status = "🟢 مفعل" if data.get("block_all_links") else "🔴 معطل"
+def get_links_keyboard(cfg):
+    status = "🟢 مفعل" if cfg.get("block_all_links") else "🔴 معطل"
     keyboard = [
         [InlineKeyboardButton(f"حظر جميع الروابط: {status}", callback_data="toggle_block_all_links")],
         [InlineKeyboardButton("➕ إضافة رابط/نطاق محظور", callback_data="add_link"),
@@ -811,9 +1126,9 @@ def get_links_keyboard(data):
     return InlineKeyboardMarkup(keyboard)
 
 
-def get_stickers_keyboard(data):
-    status_all = "🟢 مفعل" if data.get("block_stickers") else "🔴 معطل"
-    status_anim = "🟢 مفعل" if data.get("block_animated_stickers") else "🔴 معطل"
+def get_stickers_keyboard(cfg):
+    status_all = "🟢 مفعل" if cfg.get("block_stickers") else "🔴 معطل"
+    status_anim = "🟢 مفعل" if cfg.get("block_animated_stickers") else "🔴 معطل"
     keyboard = [
         [InlineKeyboardButton(f"حظر جميع الملصقات: {status_all}", callback_data="toggle_block_stickers")],
         [InlineKeyboardButton(f"حظر الملصقات المتحركة و GIF: {status_anim}", callback_data="toggle_block_animated")],
@@ -823,17 +1138,24 @@ def get_stickers_keyboard(data):
 
 
 # ---------- لوحة الإشعارات والحماية المتقدمة (ميزة جديدة) ----------
-def get_settings_keyboard(data):
-    s = data.get("settings", {})
+def get_settings_keyboard(data, cfg, is_main=True):
+    s = cfg.get("settings", {})
+    gl = data.get("settings", {})
 
     def st(key):
         return "🟢" if s.get(key) else "🔴"
 
-    allowed_count = len(data.get("allowed_inline_bots", []))
+    def st_global(key):
+        return "🟢" if gl.get(key) else "🔴"
 
-    keyboard = [
-        [InlineKeyboardButton(f"{st('notify_join_leave')} إشعاري عند إضافة/إخراج البوت", callback_data="cfg_toggle_notify_join_leave")],
-        [InlineKeyboardButton(f"{st('group_welcome')} رسالة ترحيب وتعليمات عند الإضافة", callback_data="cfg_toggle_group_welcome")],
+    allowed_count = len(cfg.get("allowed_inline_bots", []))
+
+    keyboard = []
+    # إشعارات إضافة/إخراج البوت ورسالة الترحيب تخص المالك (تحدث قبل أن تُضبط أي مجموعة) فتظهر له وحده
+    if is_main:
+        keyboard.append([InlineKeyboardButton(f"{st_global('notify_join_leave')} إشعاري عند إضافة/إخراج البوت", callback_data="cfg_toggle_notify_join_leave")])
+        keyboard.append([InlineKeyboardButton(f"{st_global('group_welcome')} رسالة ترحيب وتعليمات عند الإضافة", callback_data="cfg_toggle_group_welcome")])
+    keyboard += [
         [InlineKeyboardButton(f"{st('clean_service')} حذف رسائل الانضمام والمغادرة", callback_data="cfg_toggle_clean_service")],
         [InlineKeyboardButton(f"{st('strikes_enabled')} نظام المخالفات والكتم التلقائي", callback_data="cfg_toggle_strikes_enabled")],
         [InlineKeyboardButton(f"🔢 عدد المخالفات قبل الكتم: {s.get('strikes_limit')}", callback_data="cfg_strikes_limit")],
@@ -846,11 +1168,16 @@ def get_settings_keyboard(data):
     return InlineKeyboardMarkup(keyboard)
 
 
-def get_settings_text():
+def get_settings_text(is_main=True):
+    owner_part = ""
+    if is_main:
+        owner_part = (
+            "• **إشعاري عند إضافة/إخراج البوت:** يصلك تنبيه فوري بحساب الشخص والمجموعة والرابط والوقت (عام للمالك).\n"
+            "• **رسالة الترحيب:** تظهر مؤقتاً داخل المجموعة وتشرح الصلاحيات المطلوبة للبوت (عام للمالك).\n"
+        )
     return (
         "⚙️ **الإشعارات والحماية المتقدمة**\n\n"
-        "• **إشعاري عند إضافة/إخراج البوت:** يصلك تنبيه فوري بحساب الشخص والمجموعة والرابط والوقت.\n"
-        "• **رسالة الترحيب:** تظهر مؤقتاً داخل المجموعة وتشرح الصلاحيات المطلوبة للبوت.\n"
+        f"{owner_part}"
         "• **حذف رسائل الانضمام والمغادرة:** يبقي المجموعة نظيفة.\n"
         "• **نظام المخالفات:** من يكرر مخالفة الفلاتر خلال ساعة يُكتم تلقائياً للمدة المحددة.\n"
         "• **منع الهمسات:** تُحذف فوراً أي رسالة مرسلة عبر بوت إنلاين خارجي (الهمسات) حتى لو كان مرسلها مشرفاً، "
@@ -862,8 +1189,8 @@ def get_settings_text():
 
 
 # ---------- لوحة أوامر مسح الرسائل (ميزة جديدة) ----------
-def get_purge_text(data):
-    cmds = get_purge_commands(data)
+def get_purge_text(cfg):
+    cmds = get_purge_commands(cfg)
     cmds_text = "\n".join(f"• `{c} 100`" for c in cmds)
     return (
         "🧹 **أوامر مسح الرسائل**\n\n"
@@ -876,8 +1203,8 @@ def get_purge_text(data):
     )
 
 
-def get_purge_keyboard(data):
-    cmds = get_purge_commands(data)
+def get_purge_keyboard(cfg):
+    cmds = get_purge_commands(cfg)
     keyboard = [[InlineKeyboardButton("➕ إضافة أمر مسح جديد", callback_data="purge_add")]]
     for i, c in enumerate(cmds):
         keyboard.append([InlineKeyboardButton(f"🗑️ حذف الأمر: {c}", callback_data=f"purge_del_{i}")])
@@ -887,8 +1214,8 @@ def get_purge_keyboard(data):
 
 
 # ---------- لوحة بوتات الإنلاين المسموحة (ميزة جديدة) ----------
-def get_inline_bots_text(data):
-    bots = data.get("allowed_inline_bots", [])
+def get_inline_bots_text(cfg):
+    bots = cfg.get("allowed_inline_bots", [])
     bots_text = "، ".join(f"@{b}" for b in bots) if bots else "لا توجد"
     return (
         "🤖 **بوتات الإنلاين المسموحة**\n\n"
@@ -908,11 +1235,14 @@ def get_inline_bots_keyboard():
 
 
 # ---------- لوحات الاشتراك الإجباري (ميزة جديدة) ----------
-def get_force_sub_list_keyboard(data):
+def get_force_sub_list_keyboard(data, allowed=None):
+    """allowed: مجموعة معرّفات مسموح عرضها (None = الكل، للمشرف الرئيسي)."""
     fs_groups = data.get("force_sub_groups", {})
     groups = data.get("groups", {})
     keyboard = []
     for gid, cfg in fs_groups.items():
+        if allowed is not None and gid not in allowed:
+            continue
         gname = groups.get(gid, f"مجموعة #{gid}")
         status_icon = "🟢" if cfg.get("enabled") else "🔴"
         keyboard.append([InlineKeyboardButton(f"{status_icon} {gname}", callback_data=f"fs_manage_{gid}")])
@@ -921,10 +1251,12 @@ def get_force_sub_list_keyboard(data):
     return InlineKeyboardMarkup(keyboard)
 
 
-def get_force_sub_new_group_keyboard(data):
+def get_force_sub_new_group_keyboard(data, allowed=None):
     groups = data.get("groups", {})
     keyboard = []
     for gid, title in groups.items():
+        if allowed is not None and gid not in allowed:
+            continue
         keyboard.append([InlineKeyboardButton(f"👥 {title}", callback_data=f"fs_new_group_{gid}")])
     keyboard.append([InlineKeyboardButton("🔙 رجوع", callback_data="manage_force_sub")])
     return InlineKeyboardMarkup(keyboard)
@@ -990,23 +1322,34 @@ def build_force_sub_join_keyboard(cfg, target_user_id=None):
 
 
 # ---------- الإحصائيات وسجل المجموعات (ميزة جديدة) ----------
-def build_stats_html(data):
-    groups = data.get("groups", {})
+def build_stats_html(data, allowed=None):
+    """allowed: مجموعة معرّفات المجموعات المسموح عرضها (None = المشرف الرئيسي يرى كل شيء)."""
+    all_groups = data.get("groups", {})
+    groups = all_groups if allowed is None else {g: t for g, t in all_groups.items() if g in allowed}
     info = data.get("groups_info", {})
     removed = data.get("removed_groups", {})
     fs_active = sum(1 for c in data.get("force_sub_groups", {}).values() if c.get("enabled"))
 
-    lines = [
-        "📊 <b>الإحصائيات وسجل المجموعات</b>",
-        "",
-        f"• المجموعات النشطة: <b>{len(groups)}</b>",
-        f"• القنوات المسجّلة للإذاعة: <b>{len(data.get('channels', {}))}</b>",
-        f"• مستخدمو البوت (الخاص): <b>{len(data.get('users', []))}</b>",
-        f"• مشرفو البوت: <b>{len(data.get('admins', []))}</b>",
-        f"• مجموعات الاشتراك الإجباري المفعّل: <b>{fs_active}</b>",
-        "",
-        "👥 <b>المجموعات:</b>",
-    ]
+    if allowed is None:
+        lines = [
+            "📊 <b>الإحصائيات وسجل المجموعات</b>",
+            "",
+            f"• المجموعات النشطة: <b>{len(groups)}</b>",
+            f"• القنوات المسجّلة للإذاعة: <b>{len(data.get('channels', {}))}</b>",
+            f"• مستخدمو البوت (الخاص): <b>{len(data.get('users', []))}</b>",
+            f"• مشرفو البوت: <b>{len(data.get('admins', []))}</b>",
+            f"• مجموعات الاشتراك الإجباري المفعّل: <b>{fs_active}</b>",
+            "",
+            "👥 <b>المجموعات:</b>",
+        ]
+    else:
+        lines = [
+            "📊 <b>الإحصائيات وسجل المجموعات</b>",
+            "",
+            f"• المجموعات التي تديرها: <b>{len(groups)}</b>",
+            "",
+            "👥 <b>المجموعات:</b>",
+        ]
 
     total_len = sum(len(x) for x in lines)
     shown = 0
@@ -1031,7 +1374,7 @@ def build_stats_html(data):
     if shown < len(groups):
         lines.append(f"… و {len(groups) - shown} مجموعة أخرى.")
 
-    if removed:
+    if removed and allowed is None:
         lines.append("")
         lines.append("🚪 <b>آخر المجموعات التي أُخرج منها البوت:</b>")
         for gid, r in list(removed.items())[-5:]:
@@ -1063,9 +1406,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     register_user(user_id)
     if is_bot_admin(user_id):
         WAITING_STATES[user_id] = None
+        CURRENT_GROUP.pop(user_id, None)
         await update.message.reply_text(
             "أهلاً بك يا أدمن في لوحة التحكم الإدارية! 🛠️\nاختر من الأزرار أدناه للتحكم بالبوت:",
-            reply_markup=get_main_admin_keyboard()
+            reply_markup=get_main_admin_keyboard(is_main_admin(user_id))
         )
     else:
         await send_non_admin_response(update)
@@ -1192,6 +1536,8 @@ async def handle_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TY
                     "link": link
                 }
                 data["removed_groups"].pop(gid, None)
+                # إعدادات مستقلة لهذه المجموعة (تبقى محفوظة إن كانت موجودة من قبل)
+                ensure_group_cfg(data, gid)
                 save_data(data)
             elif chat.type == "channel":
                 # تسجيل القناة ضمن قائمة وجهات «إذاعة للقنوات»
@@ -1343,9 +1689,9 @@ async def handle_chat_member_update(update: Update, context: ContextTypes.DEFAUL
         logging.exception("خطأ أثناء تحديث سجل الأعضاء")
 
 
-# === 4.55 منادات التاغ: كلمات النداء وإعداداتها (ميزة جديدة) ===
+# === 4.55 منادات التاغ: كلمات النداء وإعداداتها (ميزة جديدة، مستقلة لكل مجموعة) ===
 def get_tag_calls(data):
-    """قائمة كلمات نداء التاغ الحالية (أو الافتراضية إن كانت فارغة/تالفة)."""
+    """قائمة كلمات نداء التاغ الحالية (أو الافتراضية إن كانت فارغة/تالفة). تقبل بيانات عامة أو إعدادات مجموعة."""
     calls = data.get("tag_calls")
     if not isinstance(calls, list) or not calls:
         return list(DEFAULT_TAG_CALLS)
@@ -1368,18 +1714,17 @@ def invalidate_tag_cfg():
     TAG_CFG_CACHE["mtime"] = None
 
 
-def get_tag_config():
-    """يعيد (كلمات النداء، هل يُشترط منشن البوت) مع ذاكرة مؤقتة تتجدد عند تغيّر ملف البيانات."""
+def get_tag_config(chat_id):
+    """يعيد (كلمات النداء، هل يُشترط منشن البوت) لهذه المجموعة مع ذاكرة مؤقتة تتجدد عند تغيّر ملف البيانات."""
     try:
         mtime = os.path.getmtime(DATA_FILE)
     except OSError:
         mtime = None
-    if mtime is None or mtime != TAG_CFG_CACHE["mtime"] or TAG_CFG_CACHE["calls"] is None:
-        data = load_data()
-        TAG_CFG_CACHE["calls"] = get_tag_calls(data)
-        TAG_CFG_CACHE["require_mention"] = bool(data.get("tag_require_mention", False))
+    if mtime is None or mtime != TAG_CFG_CACHE["mtime"] or TAG_CFG_CACHE["data"] is None:
+        TAG_CFG_CACHE["data"] = load_data()
         TAG_CFG_CACHE["mtime"] = mtime
-    return TAG_CFG_CACHE["calls"], TAG_CFG_CACHE["require_mention"]
+    cfg = ensure_group_cfg(TAG_CFG_CACHE["data"], chat_id)
+    return get_tag_calls(cfg), bool(cfg.get("tag_require_mention", False))
 
 
 def match_tag_trigger(text, bot_username, calls, require_mention):
@@ -1422,12 +1767,30 @@ def match_tag_trigger(text, bot_username, calls, require_mention):
     return None
 
 
-def get_tag_calls_text(data, bot_username):
-    calls = get_tag_calls(data)
+def match_tag_all_trigger(text, bot_username):
+    """
+    أمر «تاغ الكل» المباشر: /tageveryone أو /طاق_الكل (اختيارياً مع @يوزر_البوت ثم رسالة).
+    يعيد None إن لم يكن الأمر، وإلا نص الرسالة المرفق (قد يكون "").
+    """
+    if not text:
+        return None
+    clean = text.strip()
+    uname = (bot_username or "").lower()
+    m = re.match(r"^/(?:tageveryone|طاق_الكل)(?:@(\w+))?(?:\s+(.*))?$", clean, re.IGNORECASE | re.DOTALL)
+    if not m:
+        return None
+    addressed = (m.group(1) or "").lower()
+    if addressed and addressed != uname:
+        return None
+    return (m.group(2) or "").strip()
+
+
+def get_tag_calls_text(cfg, bot_username):
+    calls = get_tag_calls(cfg)
     uname = bot_username or "BotUsername"
     example = calls[0]
     calls_text = "\n".join(f"• `{c}`" for c in calls)
-    mention_status = "مفعّل 🟢" if data.get("tag_require_mention") else "معطّل 🔴"
+    mention_status = "مفعّل 🟢" if cfg.get("tag_require_mention") else "معطّل 🔴"
     return (
         "🏷️ **إعدادات منادات التاغ**\n\n"
         "يستطيع أي مشرف (في البوت أو في المجموعة) مناداة البوت داخل المجموعة ليبدأ التاغ الجماعي "
@@ -1437,15 +1800,16 @@ def get_tag_calls_text(data, bot_username):
         f"• `{example}` : كلمة النداء وحدها (تُعطَّل باشتراط المنشن).\n\n"
         "💡 يمكنك كتابة الرسالة بعد الكلمة مباشرة، أو تتركها فيسألك البوت عنها.\n\n"
         "🔄 **سير العمل داخل المجموعة:** النداء ← كتابة الرسالة ← اختيار الفئة "
-        "(7 / 20 / 30 / 60 يوماً أو الجميع) ← زر «🏷️ طاق» ← زر «🛑 إلغاء التاغ» أثناء العمل.\n\n"
+        "(7 / 20 / 30 / 60 يوماً أو الجميع أو «🌐 تاغ الكل») ← زر «🏷️ طاق» ← زر «🛑 إلغاء التاغ» أثناء العمل.\n\n"
+        "🌐 **تاغ الكل المباشر:** `/tageveryone` أو `/طاق_الكل` (لمشرفي المجموعة فقط) يبدأ تاغ كل الأعضاء مباشرة.\n\n"
         f"🔒 اشتراط منشن البوت قبل الكلمة: {mention_status}\n\n"
         f"📌 **كلمات النداء الحالية:**\n{calls_text}\n\n"
         "بالأزرار أدناه يمكنك تغيير اسم أي كلمة نداء أو حذفها أو إضافة كلمة جديدة."
     )
 
 
-def get_tag_calls_keyboard(data):
-    calls = get_tag_calls(data)
+def get_tag_calls_keyboard(cfg):
+    calls = get_tag_calls(cfg)
     rows = []
     for i, c in enumerate(calls):
         rows.append([
@@ -1453,7 +1817,7 @@ def get_tag_calls_keyboard(data):
             InlineKeyboardButton("🗑️ حذف", callback_data=f"tcall_del_{i}")
         ])
     rows.append([InlineKeyboardButton("➕ إضافة كلمة نداء", callback_data="tcall_add")])
-    status = "🟢" if data.get("tag_require_mention") else "🔴"
+    status = "🟢" if cfg.get("tag_require_mention") else "🔴"
     rows.append([InlineKeyboardButton(f"{status} اشتراط منشن البوت قبل الكلمة", callback_data="tcall_toggle_mention")])
     rows.append([InlineKeyboardButton("♻️ استعادة الافتراضي", callback_data="tcall_reset")])
     rows.append([InlineKeyboardButton("🔙 رجوع للقائمة الرئيسية", callback_data="main_menu")])
@@ -1510,6 +1874,99 @@ def select_tag_members(chat_id, days, admins_map):
     return result
 
 
+# ---------- «تاغ الكل»: جلب كل أعضاء المجموعة ----------
+# واجهة Bot API لا تتيح للبوت جلب قائمة الأعضاء، لذلك تعتمد الميزة على طبقتين:
+#  1) سجل الأعضاء الذي يبنيه البوت (من كتب / انضم / مشرفو المجموعة) — يعمل دائماً بدون أي إعداد إضافي.
+#  2) (اختياري) مزامنة كاملة عبر MTProto باستخدام مكتبة Telethon بحساب البوت نفسه، فتُضاف إلى السجل
+#     كل أعضاء المجموعة بمن فيهم الصامتون. تتطلب TG_API_ID و TG_API_HASH، وأن يكون البوت مشرفاً في المجموعة.
+def mtproto_configured():
+    return bool(TELETHON_AVAILABLE and TG_API_ID and TG_API_HASH and BOT_TOKEN)
+
+
+async def get_mtproto_client():
+    """ينشئ (مرة واحدة) عميل MTProto بحساب البوت. يعيد None عند عدم الإعداد أو الفشل (مع إعادة المحاولة بعد 10 دقائق)."""
+    if not mtproto_configured():
+        return None
+    if MTPROTO["failed"] and time.time() - MTPROTO["failed"] < 600:
+        return None
+
+    client = MTPROTO["client"]
+    try:
+        if client is not None and client.is_connected():
+            return client
+    except Exception:
+        pass
+
+    if MTPROTO["lock"] is None:
+        MTPROTO["lock"] = asyncio.Lock()
+    async with MTPROTO["lock"]:
+        client = MTPROTO["client"]
+        try:
+            if client is not None and client.is_connected():
+                return client
+        except Exception:
+            pass
+        try:
+            client = TelegramClient(StringSession(), int(TG_API_ID), TG_API_HASH)
+            await client.start(bot_token=BOT_TOKEN)
+            MTPROTO["client"] = client
+            MTPROTO["failed"] = False
+            return client
+        except Exception:
+            logging.exception("تعذّر تشغيل عميل MTProto (تاغ الكل سيعتمد على سجل الأعضاء فقط)")
+            MTPROTO["client"] = None
+            MTPROTO["failed"] = time.time()
+            return None
+
+
+async def sync_members_via_mtproto(chat_id):
+    """
+    يزامن أعضاء المجموعة كاملة إلى سجل الأعضاء عبر MTProto.
+    يعيد الحالة: "off" (غير مفعّل/غير مُعدّ) | "ok" (تمت المزامنة) | "failed" (فشلت، يُستخدم السجل الحالي).
+    """
+    if not mtproto_configured():
+        return "off"
+    client = await get_mtproto_client()
+    if client is None:
+        return "failed"
+
+    async def _collect():
+        members = {}
+        async for u in client.iter_participants(int(chat_id)):
+            if getattr(u, "bot", False) or getattr(u, "deleted", False):
+                continue
+            parts = [getattr(u, "first_name", None), getattr(u, "last_name", None)]
+            name = " ".join(p for p in parts if p).strip() or getattr(u, "username", None) or "عضو"
+            members[u.id] = name
+        return members
+
+    try:
+        members = await asyncio.wait_for(_collect(), timeout=MTPROTO_FETCH_TIMEOUT)
+        merge_members_into_registry(chat_id, members)
+        return "ok"
+    except Exception:
+        logging.exception("فشلت مزامنة أعضاء المجموعة عبر MTProto")
+        return "failed"
+
+
+async def is_tag_all_allowed(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int) -> bool:
+    """«تاغ الكل» لمشرفي هذه المجموعة فعلياً (فحص حي) أو للمشرف الرئيسي فقط."""
+    if is_main_admin(user_id):
+        return True
+    return await is_real_group_admin(context, chat_id, user_id)
+
+
+async def get_members_for_period(context: ContextTypes.DEFAULT_TYPE, chat_id: int, period_key, admins_map):
+    """يعيد (قائمة الأعضاء، حالة مزامنة MTProto أو None). خيار everyone يزامن أولاً ثم يجمع كل المعروفين."""
+    if period_key == "everyone":
+        sync_state = await sync_members_via_mtproto(chat_id)
+        fresh_admins = await fetch_group_admins(context, chat_id)
+        merged_admins = dict(admins_map or {})
+        merged_admins.update(fresh_admins)
+        return select_tag_members(chat_id, None, merged_admins), sync_state
+    return select_tag_members(chat_id, TAG_PERIOD_DAYS[period_key], admins_map), None
+
+
 def format_tag_duration(batches):
     seconds = int(max(0, batches - 1) * TAG_BATCH_DELAY)
     if seconds < 60:
@@ -1541,16 +1998,31 @@ def get_tag_menu_keyboard(chat_id, admins_map):
         rows.append(pair)
     all_count = len(select_tag_members(chat_id, None, admins_map))
     rows.append([InlineKeyboardButton(f"👥 الجميع بدون استثناء ({all_count})", callback_data="tag_pick_all")])
+    rows.append([InlineKeyboardButton(f"🌐 تاغ الكل — Tag All ({all_count}+)", callback_data="tag_pick_everyone")])
     rows.append([InlineKeyboardButton("❌ إغلاق", callback_data="tag_close")])
     return InlineKeyboardMarkup(rows)
 
 
-def build_tag_confirm_text(period_key, members_count, custom_text):
+def build_tag_confirm_text(period_key, members_count, custom_text, total=None, sync_state=None):
     batches = math.ceil(members_count / TAG_BATCH_SIZE)
+    extra = ""
+    if period_key == "everyone":
+        if total:
+            extra += f"📊 <b>التغطية:</b> {members_count} من أصل ≈{total} عضواً في المجموعة\n"
+        if sync_state == "ok":
+            extra += "✅ <i>تمت مزامنة قائمة الأعضاء كاملة عبر MTProto.</i>\n"
+        elif sync_state == "failed":
+            extra += "⚠️ <i>تعذّرت المزامنة عبر MTProto؛ اعتُمد سجل الأعضاء الذي رصده البوت.</i>\n"
+        else:
+            extra += (
+                "ℹ️ <i>يعتمد هذا التاغ على الأعضاء الذين رصدهم البوت (كتابة/انضمام) ومشرفي المجموعة؛ "
+                "قد لا يشمل الصامتين الذين لم يُرصدوا بعد.</i>\n"
+            )
     return (
         "🏷️ <b>تأكيد التاغ الجماعي</b>\n\n"
         f"📌 <b>الفئة:</b> {h(TAG_PERIOD_LABELS[period_key])}\n"
         f"👥 <b>عدد الأعضاء:</b> {members_count}\n"
+        f"{extra}"
         f"📦 <b>عدد الرسائل:</b> {batches} (كل رسالة {TAG_BATCH_SIZE} أعضاء)\n"
         f"⏱️ <b>المدة التقريبية:</b> {format_tag_duration(batches)}\n\n"
         f"📝 <b>الرسالة:</b>\n{h(custom_text)}\n\n"
@@ -1574,10 +2046,50 @@ async def _edit_html(message, text, reply_markup=None):
         pass
 
 
-async def open_tag_menu(context: ContextTypes.DEFAULT_TYPE, chat_id: int, custom_text, admins_map, edit_message_id=None):
+async def show_everyone_confirm(context: ContextTypes.DEFAULT_TYPE, chat_id: int, menu_id: int, pending):
+    """يجمع أعضاء «تاغ الكل» (مع المزامنة الاختيارية) ثم يحوّل رسالة القائمة إلى شاشة التأكيد."""
+    members, sync_state = await get_members_for_period(context, chat_id, "everyone", pending["admins"])
+    try:
+        total = await context.bot.get_chat_member_count(chat_id)
+    except Exception:
+        total = None
+
+    if not members:
+        try:
+            await context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=menu_id,
+                text="ℹ️ لا يوجد أعضاء مسجّلون بعد لهذه المجموعة.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="tag_back"),
+                                                    InlineKeyboardButton("❌ إغلاق", callback_data="tag_close")]])
+            )
+        except Exception:
+            pass
+        return False
+
+    pending["period"] = "everyone"
+    pending["members"] = members
+    pending["created"] = time.time()
+    try:
+        await context.bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=menu_id,
+            text=build_tag_confirm_text("everyone", len(members), pending["text"], total, sync_state),
+            parse_mode='HTML',
+            reply_markup=get_tag_confirm_keyboard(),
+            disable_web_page_preview=True
+        )
+    except Exception:
+        logging.exception("فشل عرض شاشة تأكيد تاغ الكل")
+        return False
+    return True
+
+
+async def open_tag_menu(context: ContextTypes.DEFAULT_TYPE, chat_id: int, custom_text, admins_map, edit_message_id=None, preselect=None):
     """
-    يعرض قائمة اختيار الفئة (7/20/30/60/الجميع). إن مُرّر edit_message_id تُحوَّل تلك الرسالة إلى القائمة،
+    يعرض قائمة اختيار الفئة (7/20/30/60/الجميع/تاغ الكل). إن مُرّر edit_message_id تُحوَّل تلك الرسالة إلى القائمة،
     وإلا تُرسل قائمة جديدة. يعيد معرّف رسالة القائمة أو None عند الفشل.
+    preselect="everyone" ينتقل مباشرة إلى شاشة تأكيد «تاغ الكل».
     """
     now_ts = time.time()
     for k in [k for k, v in TAG_PENDING.items() if now_ts - v.get("created", 0) > TAG_PENDING_TTL]:
@@ -1615,12 +2127,16 @@ async def open_tag_menu(context: ContextTypes.DEFAULT_TYPE, chat_id: int, custom
             logging.exception("فشل إرسال قائمة التاغ")
             return None
 
-    TAG_PENDING[(chat_id, menu_id)] = {
+    pending = {
         "text": custom_text,
         "admins": admins_map,
         "period": None,
         "created": now_ts
     }
+    TAG_PENDING[(chat_id, menu_id)] = pending
+
+    if preselect == "everyone":
+        await show_everyone_confirm(context, chat_id, menu_id, pending)
     return menu_id
 
 
@@ -1629,6 +2145,7 @@ async def tag_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     نداء البوت للتاغ داخل المجموعة (يعمل في group=1 بجانب فلاتر الحماية):
       1) إن كان المشرف قد ناداه وننتظر رسالته: نلتقط أول رسالة يكتبها ونعرض قائمة الفئات.
       2) وإلا نفحص هل الرسالة نداء (@يوزر_البوت طاق / /طاق / طاق ...) من مشرف بوت أو مشرف مجموعة.
+      3) أمر «تاغ الكل» المباشر (/tageveryone أو /طاق_الكل) لمشرفي هذه المجموعة فعلياً.
     كلمات النداء قابلة للتغيير من لوحة المشرفين (إعدادات منادات التاغ). غير المشرفين يُتجاهلون بصمت.
     """
     msg = update.message
@@ -1644,8 +2161,14 @@ async def tag_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = user.id if user else 0
     text = (msg.text or "").strip()
 
-    calls, require_mention = get_tag_config()
+    calls, require_mention = get_tag_config(chat_id)
     rest = match_tag_trigger(text, context.bot.username, calls, require_mention) if text else None
+    all_mode = False
+    if rest is None and text:
+        rest_all = match_tag_all_trigger(text, context.bot.username)
+        if rest_all is not None:
+            rest = rest_all
+            all_mode = True
 
     # ---------- 1) التقاط رسالة التاغ بعد النداء ----------
     aw_key = (chat_id, uid)
@@ -1662,7 +2185,10 @@ async def tag_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if body:
                 TAG_AWAIT.pop(aw_key, None)
                 custom = body[:TAG_MESSAGE_MAX_LEN].strip() or DEFAULT_TAG_MESSAGE
-                await open_tag_menu(context, chat_id, custom, aw["admins"], edit_message_id=aw["prompt_id"])
+                await open_tag_menu(
+                    context, chat_id, custom, aw["admins"],
+                    edit_message_id=aw["prompt_id"], preselect=aw.get("preselect")
+                )
                 try:
                     await msg.delete()
                 except Exception:
@@ -1674,7 +2200,11 @@ async def tag_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ---------- 2) نداء جديد للتاغ ----------
     is_anonymous_admin = bool(msg.sender_chat and msg.sender_chat.id == chat_id)
-    allowed = is_anonymous_admin or bool(user and await is_group_admin(context, chat_id, user.id))
+    if all_mode:
+        # تاغ الكل: مشرف هذه المجموعة فعلياً فقط (أو المشرف الرئيسي)
+        allowed = is_anonymous_admin or bool(user and await is_tag_all_allowed(context, chat_id, user.id))
+    else:
+        allowed = is_anonymous_admin or bool(user and await is_group_admin(context, chat_id, user.id))
     if not allowed:
         return
 
@@ -1694,6 +2224,7 @@ async def tag_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rest = rest[:TAG_MESSAGE_MAX_LEN].strip()
 
     admins_map = await fetch_group_admins(context, chat_id)
+    preselect = "everyone" if all_mode else None
 
     # تنظيف أي انتظار قديم لنفس المشرف أو منتهي الصلاحية
     now_ts = time.time()
@@ -1708,7 +2239,7 @@ async def tag_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if rest:
         # الرسالة كُتبت مع النداء مباشرة: ننتقل لاختيار الفئة
-        await open_tag_menu(context, chat_id, rest, admins_map)
+        await open_tag_menu(context, chat_id, rest, admins_map, preselect=preselect)
     else:
         mention = user_mention_html(user.id, user.first_name) if (user and not is_anonymous_admin) else "المشرف"
         kb = InlineKeyboardMarkup([
@@ -1725,7 +2256,12 @@ async def tag_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode='HTML',
                 reply_markup=kb
             )
-            TAG_AWAIT[aw_key] = {"prompt_id": prompt.message_id, "admins": admins_map, "created": now_ts}
+            TAG_AWAIT[aw_key] = {
+                "prompt_id": prompt.message_id,
+                "admins": admins_map,
+                "created": now_ts,
+                "preselect": preselect
+            }
         except Exception:
             logging.exception("فشل إرسال طلب كتابة رسالة التاغ")
             return
@@ -1801,7 +2337,10 @@ async def tag_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
             return
         await query.answer()
-        await open_tag_menu(context, chat_id, DEFAULT_TAG_MESSAGE, aw["admins"], edit_message_id=message.message_id)
+        await open_tag_menu(
+            context, chat_id, DEFAULT_TAG_MESSAGE, aw["admins"],
+            edit_message_id=message.message_id, preselect=aw.get("preselect")
+        )
         return
 
     pending = TAG_PENDING.get(key)
@@ -1816,6 +2355,7 @@ async def tag_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "tag_back":
         pending["period"] = None
+        pending.pop("members", None)
         await query.answer()
         await _edit_html(
             message,
@@ -1829,6 +2369,16 @@ async def tag_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if period_key not in TAG_PERIOD_DAYS:
             await query.answer()
             return
+
+        if period_key == "everyone":
+            # تاغ الكل: مشرف هذه المجموعة فعلياً فقط (فحص حي)
+            if not await is_tag_all_allowed(context, chat_id, user_id):
+                await query.answer("❌ «تاغ الكل» مخصص لمشرفي هذه المجموعة فقط.", show_alert=True)
+                return
+            await query.answer("⏳ جاري تجميع قائمة الأعضاء...")
+            await show_everyone_confirm(context, chat_id, message.message_id, pending)
+            return
+
         members = select_tag_members(chat_id, TAG_PERIOD_DAYS[period_key], pending["admins"])
         if not members:
             await query.answer("ℹ️ لا يوجد أعضاء مسجّلون ضمن هذه الفئة بعد.", show_alert=True)
@@ -1850,7 +2400,14 @@ async def tag_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if chat_id in TAG_JOBS:
             await query.answer("⚠️ هناك عملية تاغ جارية بالفعل.", show_alert=True)
             return
-        members = select_tag_members(chat_id, TAG_PERIOD_DAYS[period_key], pending["admins"])
+
+        if period_key == "everyone":
+            if not await is_tag_all_allowed(context, chat_id, user_id):
+                await query.answer("❌ «تاغ الكل» مخصص لمشرفي هذه المجموعة فقط.", show_alert=True)
+                return
+            members = pending.get("members") or []
+        else:
+            members = select_tag_members(chat_id, TAG_PERIOD_DAYS[period_key], pending["admins"])
         if not members:
             await query.answer("ℹ️ لا يوجد أعضاء ضمن هذه الفئة.", show_alert=True)
             return
@@ -1882,6 +2439,7 @@ async def run_tag_job(context: ContextTypes.DEFAULT_TYPE, chat_id: int, job, mem
     """
     ينفّذ التاغ على دفعات (10 أعضاء لكل رسالة). كل دفعة تحمل الرسالة المرفقة وزر «إلغاء التاغ»؛
     وعند إرسال الدفعة التالية يُزال الزر من السابقة بحيث يبقى زر واحد ظاهر أسفل آخر دفعة.
+    عند خطأ 429 (RetryAfter) ينتظر البوت المدة التي يطلبها تيليجرام ثم يعيد المحاولة.
     """
     batches = [members[i:i + TAG_BATCH_SIZE] for i in range(0, len(members), TAG_BATCH_SIZE)]
     total_batches = len(batches)
@@ -1907,7 +2465,9 @@ async def run_tag_job(context: ContextTypes.DEFAULT_TYPE, chat_id: int, job, mem
             )
 
             sent = None
-            for _ in range(3):
+            for _ in range(TAG_SEND_RETRIES):
+                if job["cancelled"]:
+                    break
                 try:
                     sent = await context.bot.send_message(
                         chat_id=chat_id,
@@ -1921,7 +2481,8 @@ async def run_tag_job(context: ContextTypes.DEFAULT_TYPE, chat_id: int, job, mem
                     await asyncio.sleep(retry_wait_seconds(e) + 1)
 
             if sent is None:
-                failed = True
+                if not job["cancelled"]:
+                    failed = True
                 break
 
             tagged += len(batch)
@@ -2014,6 +2575,460 @@ async def handle_force_sub_recheck(update: Update, context: ContextTypes.DEFAULT
         await query.answer("❌ لم يتم رصد اشتراكك بعد. يرجى الاشتراك في القناة أولاً ثم إعادة المحاولة.", show_alert=True)
 
 
+async def allowed_group_ids(context: ContextTypes.DEFAULT_TYPE, user_id: int, bot_data):
+    """مجموعة معرّفات المجموعات التي يديرها المستخدم فعلاً (فحص حي). None = المشرف الرئيسي (كل المجموعات)."""
+    if is_main_admin(user_id):
+        return None
+    groups = await filter_manageable(context, user_id, bot_data.get("groups", {}))
+    return set(groups.keys())
+
+
+async def show_group_chooser(query, context, user_id, action, bot_data):
+    """الخطوة الأولى قبل أي لوحة إعدادات: اختيار المجموعة (تظهر فقط المجموعات التي يشرف عليها المستخدم فعلاً)."""
+    groups = await filter_manageable(context, user_id, bot_data.get("groups", {}))
+    if not groups:
+        await safe_edit_text(
+            query.message,
+            "❌ لا توجد مجموعات تملك صلاحية إدارتها حالياً.\n\n"
+            "يجب أن يكون البوت داخل المجموعة وأن تكون أنت مشرفاً فيها.",
+            reply_markup=get_back_keyboard()
+        )
+        return
+    await safe_edit_text(
+        query.message,
+        "🎯 **اختر المجموعة التي تريد ضبط إعداداتها:**\n\n"
+        "تظهر هنا فقط المجموعات التي أنت مشرف فيها، وأي تغيير يُطبَّق على المجموعة المختارة وحدها.",
+        reply_markup=get_group_chooser_keyboard(groups, action)
+    )
+
+
+async def scoped_action_handler(query, context, user_id, action, gid, bot_data, cfg, is_main):
+    """
+    كل إعدادات المجموعة الواحدة (الكلمات، الإيموجي، الروابط، الملصقات، الوضع الصامت، الاستغاثة، المسح،
+    منادات التاغ، الإشعارات والحماية). تُنفَّذ دائماً على إعدادات المجموعة المختارة فقط (cfg)،
+    وقد تم التحقق من صلاحية المستخدم عليها قبل الوصول إلى هنا.
+    """
+    def S(kb):
+        return scope_kb(kb, gid)
+
+    hdr = group_header(bot_data, gid)
+
+    # ---------- الإشعارات والحماية المتقدمة ----------
+    if action == "manage_settings":
+        await safe_edit_text(query.message, hdr + get_settings_text(is_main), reply_markup=S(get_settings_keyboard(bot_data, cfg, is_main)))
+
+    elif action.startswith("cfg_toggle_"):
+        key = action.replace("cfg_toggle_", "")
+        if key in GROUP_SETTINGS_DEFAULTS and isinstance(GROUP_SETTINGS_DEFAULTS[key], bool):
+            cfg["settings"][key] = not cfg["settings"].get(key, GROUP_SETTINGS_DEFAULTS[key])
+            save_data(bot_data)
+        elif key in GLOBAL_SETTINGS_KEYS and is_main:
+            bot_data["settings"][key] = not bot_data["settings"].get(key, DEFAULT_SETTINGS[key])
+            save_data(bot_data)
+        await safe_edit_text(query.message, hdr + get_settings_text(is_main), reply_markup=S(get_settings_keyboard(bot_data, cfg, is_main)))
+
+    elif action == "cfg_strikes_limit":
+        WAITING_STATES[user_id] = "cfg_strikes_limit"
+        await safe_edit_text(
+            query.message,
+            hdr + "🔢 **أرسل عدد المخالفات التي يُكتم بعدها العضو تلقائياً (رقم):**",
+            reply_markup=S(get_back_keyboard("manage_settings"))
+        )
+
+    elif action == "cfg_strikes_minutes":
+        WAITING_STATES[user_id] = "cfg_strikes_minutes"
+        await safe_edit_text(
+            query.message,
+            hdr + "⏱️ **أرسل مدة الكتم التلقائي بالدقائق (رقم):**",
+            reply_markup=S(get_back_keyboard("manage_settings"))
+        )
+
+    # ---------- بوتات الإنلاين المسموحة ----------
+    elif action == "manage_inline_bots":
+        await safe_edit_text(query.message, hdr + get_inline_bots_text(cfg), reply_markup=S(get_inline_bots_keyboard()))
+
+    elif action == "inline_bot_add":
+        WAITING_STATES[user_id] = "add_inline_bot"
+        await safe_edit_text(
+            query.message,
+            hdr + "✏️ **أرسل يوزر بوت الإنلاين المسموح (مثال: @gif):**",
+            reply_markup=S(get_back_keyboard("manage_inline_bots"))
+        )
+
+    elif action == "inline_bot_clear":
+        cfg["allowed_inline_bots"] = []
+        save_data(bot_data)
+        await safe_edit_text(query.message, hdr + get_inline_bots_text(cfg), reply_markup=S(get_inline_bots_keyboard()))
+
+    # ---------- أوامر مسح الرسائل ----------
+    elif action == "manage_purge":
+        await safe_edit_text(query.message, hdr + get_purge_text(cfg), reply_markup=S(get_purge_keyboard(cfg)))
+
+    elif action == "purge_add":
+        WAITING_STATES[user_id] = "add_purge_cmd"
+        await safe_edit_text(
+            query.message,
+            hdr + "✏️ **أرسل كلمة أو عبارة أمر المسح الجديد (بدون الرقم).**\n\n"
+            "مثال: إذا أرسلت `نظف` فسيصبح الأمر داخل المجموعة: `نظف 100`",
+            reply_markup=S(get_back_keyboard("manage_purge"))
+        )
+
+    elif action.startswith("purge_del_"):
+        try:
+            idx = int(action.replace("purge_del_", ""))
+        except ValueError:
+            idx = -1
+        cmds = get_purge_commands(cfg)
+        if len(cmds) <= 1:
+            await safe_edit_text(
+                query.message,
+                hdr + "⚠️ لا يمكن حذف آخر أمر مسح متبقٍ. أضف أمراً جديداً أولاً ثم احذف القديم.\n\n" + get_purge_text(cfg),
+                reply_markup=S(get_purge_keyboard(cfg))
+            )
+            return
+        if 0 <= idx < len(cmds):
+            removed_cmd = cmds.pop(idx)
+            cfg["purge_commands"] = cmds
+            save_data(bot_data)
+            await safe_edit_text(
+                query.message,
+                hdr + f"✅ تم حذف الأمر: {removed_cmd}\n\n" + get_purge_text(cfg),
+                reply_markup=S(get_purge_keyboard(cfg))
+            )
+        else:
+            await safe_edit_text(query.message, hdr + get_purge_text(cfg), reply_markup=S(get_purge_keyboard(cfg)))
+
+    elif action == "purge_reset":
+        cfg["purge_commands"] = list(DEFAULT_PURGE_COMMANDS)
+        save_data(bot_data)
+        await safe_edit_text(
+            query.message,
+            hdr + "✅ تمت استعادة أوامر المسح الافتراضية.\n\n" + get_purge_text(cfg),
+            reply_markup=S(get_purge_keyboard(cfg))
+        )
+
+    # ---------- إعدادات منادات التاغ ----------
+    elif action == "manage_tag_calls":
+        await safe_edit_text(
+            query.message,
+            hdr + get_tag_calls_text(cfg, context.bot.username),
+            reply_markup=S(get_tag_calls_keyboard(cfg))
+        )
+
+    elif action == "tcall_add":
+        WAITING_STATES[user_id] = "add_tag_call"
+        await safe_edit_text(
+            query.message,
+            hdr + "✏️ **أرسل كلمة النداء الجديدة** (كلمة أو عبارة قصيرة حتى 20 حرفاً، بدون رموز خاصة)\n\n"
+            "مثال: إذا أرسلت `نادي` فسيصبح النداء داخل المجموعة: `@يوزر_البوت نادي`",
+            reply_markup=S(get_back_keyboard("manage_tag_calls"))
+        )
+
+    elif action.startswith("tcall_edit_"):
+        try:
+            idx = int(action.replace("tcall_edit_", ""))
+        except ValueError:
+            idx = -1
+        calls = get_tag_calls(cfg)
+        if 0 <= idx < len(calls):
+            WAITING_STATES[user_id] = f"edit_tag_call_{idx}"
+            await safe_edit_text(
+                query.message,
+                hdr + f"✏️ **أرسل الاسم الجديد بدل كلمة النداء** `{calls[idx]}`",
+                reply_markup=S(get_back_keyboard("manage_tag_calls"))
+            )
+        else:
+            await safe_edit_text(query.message, hdr + get_tag_calls_text(cfg, context.bot.username), reply_markup=S(get_tag_calls_keyboard(cfg)))
+
+    elif action.startswith("tcall_del_"):
+        try:
+            idx = int(action.replace("tcall_del_", ""))
+        except ValueError:
+            idx = -1
+        calls = get_tag_calls(cfg)
+        if len(calls) <= 1:
+            await safe_edit_text(
+                query.message,
+                hdr + "⚠️ لا يمكن حذف آخر كلمة نداء متبقية. أضف كلمة جديدة أولاً ثم احذف القديمة.\n\n"
+                + get_tag_calls_text(cfg, context.bot.username),
+                reply_markup=S(get_tag_calls_keyboard(cfg))
+            )
+            return
+        if 0 <= idx < len(calls):
+            removed_call = calls.pop(idx)
+            cfg["tag_calls"] = calls
+            save_data(bot_data)
+            await safe_edit_text(
+                query.message,
+                hdr + f"✅ تم حذف كلمة النداء: {removed_call}\n\n" + get_tag_calls_text(cfg, context.bot.username),
+                reply_markup=S(get_tag_calls_keyboard(cfg))
+            )
+        else:
+            await safe_edit_text(query.message, hdr + get_tag_calls_text(cfg, context.bot.username), reply_markup=S(get_tag_calls_keyboard(cfg)))
+
+    elif action == "tcall_toggle_mention":
+        cfg["tag_require_mention"] = not cfg.get("tag_require_mention", False)
+        save_data(bot_data)
+        await safe_edit_text(
+            query.message,
+            hdr + get_tag_calls_text(cfg, context.bot.username),
+            reply_markup=S(get_tag_calls_keyboard(cfg))
+        )
+
+    elif action == "tcall_reset":
+        cfg["tag_calls"] = list(DEFAULT_TAG_CALLS)
+        cfg["tag_require_mention"] = False
+        save_data(bot_data)
+        await safe_edit_text(
+            query.message,
+            hdr + "✅ تمت استعادة كلمات النداء الافتراضية.\n\n" + get_tag_calls_text(cfg, context.bot.username),
+            reply_markup=S(get_tag_calls_keyboard(cfg))
+        )
+
+    # ---------- الوضع الصامت ----------
+    elif action == "manage_silent":
+        s = cfg.get("silent_mode", {})
+        msg = (
+            hdr + "🔇 **إعدادات الوضع الصامت:**\n\n"
+            f"• التفعيل التلقائي: {'تفعيل' if s.get('enabled') else 'تعطيل'}\n"
+            f"• الجدول اليومي: من `{s.get('start_time')}` إلى `{s.get('end_time')}`\n"
+            f"• رسالة التنبيه:\n_{s.get('custom_message')}_"
+        )
+        await safe_edit_text(query.message, msg, reply_markup=S(get_silent_keyboard(cfg)))
+
+    elif action == "toggle_silent":
+        cfg["silent_mode"]["enabled"] = not cfg["silent_mode"].get("enabled", False)
+        save_data(bot_data)
+        await safe_edit_text(query.message, hdr + "تم تغيير حالة الوضع الصامت بنجاح!", reply_markup=S(get_silent_keyboard(cfg)))
+
+    elif action == "silent_durations":
+        await safe_edit_text(query.message, hdr + "⏱️ **اختر مدة الوضع الصامت المباشر:**", reply_markup=S(get_durations_keyboard()))
+
+    elif action.startswith("dur_"):
+        try:
+            minutes = int(action.replace("dur_", ""))
+        except ValueError:
+            return
+        until_ts = int((datetime.now() + timedelta(minutes=minutes)).timestamp())
+        cfg["silent_mode"]["until_timestamp"] = until_ts
+        cfg["silent_mode"]["enabled"] = True
+        save_data(bot_data)
+
+        custom_msg = cfg["silent_mode"].get("custom_message", "")
+        try:
+            await context.bot.send_message(
+                chat_id=int(gid),
+                text=f"🔇 **تم تفعيل الوضع الصامت لمدة {minutes} دقيقة!**\n\n{custom_msg}",
+                parse_mode='Markdown'
+            )
+        except Exception:
+            pass
+
+        await safe_edit_text(query.message, hdr + f"✅ تم تفعيل الوضع الصامت لمدة {minutes} دقيقة بنجاح!", reply_markup=S(get_silent_keyboard(cfg)))
+
+    elif action == "set_silent_schedule":
+        WAITING_STATES[user_id] = "set_schedule"
+        await safe_edit_text(
+            query.message,
+            hdr + "⏰ **أرسل وقت البدء والانتهاء للوضع الصامت بالشكل التالي:**\n\n"
+            "`22:00-07:00`\n"
+            "(مع الأخذ بالاعتبار نظام 24 ساعة)",
+            reply_markup=S(get_back_keyboard("manage_silent"))
+        )
+
+    elif action == "edit_silent_msg":
+        WAITING_STATES[user_id] = "set_silent_msg"
+        await safe_edit_text(query.message, hdr + "✏️ **أرسل الرسالة التوضيحية الجديدة للوضع الصامت:**", reply_markup=S(get_back_keyboard("manage_silent")))
+
+    # ---------- نداء الاستغاثة ----------
+    elif action == "manage_rescue":
+        r = cfg.get("rescue_mode", {})
+        msg = (
+            hdr + "🆘 **إعدادات نداء الاستغاثة:**\n\n"
+            f"• الحالة: {'مفعل' if r.get('enabled') else 'معطل'}\n"
+            f"• كلمة النداء: `{r.get('keyword')}`\n"
+            f"• عدد النداءات المطلوبة: {r.get('threshold')}\n"
+            f"• مدة الصمت التلقائي: {r.get('duration_minutes')} دقيقة\n"
+            f"• رسالة النداء:\n_{r.get('message')}_\n\n"
+            "عند تكرار كلمة النداء من الأعضاء بالعدد المحدد، يتم تفعيل الوضع الصامت تلقائياً في هذه المجموعة."
+        )
+        await safe_edit_text(query.message, msg, reply_markup=S(get_rescue_keyboard(cfg)))
+
+    elif action == "rescue_toggle":
+        cfg["rescue_mode"]["enabled"] = not cfg["rescue_mode"].get("enabled", False)
+        RESCUE_TRACK.pop(int(gid), None)
+        save_data(bot_data)
+        await safe_edit_text(query.message, hdr + "تم تغيير حالة نداء الاستغاثة بنجاح!", reply_markup=S(get_rescue_keyboard(cfg)))
+
+    elif action == "rescue_set_keyword":
+        WAITING_STATES[user_id] = "rescue_set_keyword"
+        await safe_edit_text(query.message, hdr + "🗣️ **أرسل كلمة أو عبارة النداء الجديدة:**", reply_markup=S(get_back_keyboard("manage_rescue")))
+
+    elif action == "rescue_set_threshold":
+        WAITING_STATES[user_id] = "rescue_set_threshold"
+        await safe_edit_text(query.message, hdr + "🔢 **أرسل عدد مرات النداء المطلوبة لتفعيل الوضع الصامت (رقم):**", reply_markup=S(get_back_keyboard("manage_rescue")))
+
+    elif action == "rescue_set_duration":
+        WAITING_STATES[user_id] = "rescue_set_duration"
+        await safe_edit_text(query.message, hdr + "⏱️ **أرسل مدة الوضع الصامت بالدقائق (رقم):**", reply_markup=S(get_back_keyboard("manage_rescue")))
+
+    elif action == "rescue_set_message":
+        WAITING_STATES[user_id] = "rescue_set_message"
+        await safe_edit_text(query.message, hdr + "✏️ **أرسل رسالة النداء الجديدة التي تظهر عند تفعيل الوضع الصامت تلقائياً:**", reply_markup=S(get_back_keyboard("manage_rescue")))
+
+    # ---------- الكلمات ----------
+    elif action == "manage_words":
+        words = ", ".join(cfg.get("words", [])) or "لا توجد"
+        keyboard = [
+            [InlineKeyboardButton("➕ إضافة كلمة", callback_data="add_word"), InlineKeyboardButton("🗑️ مسح الكل", callback_data="clear_words")],
+            [InlineKeyboardButton("🔙 رجوع", callback_data="main_menu")]
+        ]
+        await safe_edit_text(query.message, hdr + f"⛔ **الكلمات المحظورة:**\n`{words}`", reply_markup=S(InlineKeyboardMarkup(keyboard)))
+
+    elif action == "add_word":
+        WAITING_STATES[user_id] = "add_word"
+        await safe_edit_text(query.message, hdr + "✏️ **أرسل الكلمة المحظورة:**", reply_markup=S(get_back_keyboard("manage_words")))
+
+    elif action == "clear_words":
+        cfg["words"] = []
+        save_data(bot_data)
+        await safe_edit_text(query.message, hdr + "✅ تم تفريغ الكلمات.", reply_markup=S(get_back_keyboard("manage_words")))
+
+    # ---------- الإيموجيات ----------
+    elif action == "manage_emojis":
+        emojis = " ".join(cfg.get("emojis", [])) or "لا توجد"
+        keyboard = [
+            [InlineKeyboardButton("➕ إضافة إيموجي", callback_data="add_emoji"), InlineKeyboardButton("🗑️ مسح الكل", callback_data="clear_emojis")],
+            [InlineKeyboardButton("🔙 رجوع", callback_data="main_menu")]
+        ]
+        await safe_edit_text(query.message, hdr + f"😀 **الإيموجيات المحظورة:**\n{emojis}", reply_markup=S(InlineKeyboardMarkup(keyboard)))
+
+    elif action == "add_emoji":
+        WAITING_STATES[user_id] = "add_emoji"
+        await safe_edit_text(query.message, hdr + "✏️ **أرسل الإيموجي المحظور:**", reply_markup=S(get_back_keyboard("manage_emojis")))
+
+    elif action == "clear_emojis":
+        cfg["emojis"] = []
+        save_data(bot_data)
+        await safe_edit_text(query.message, hdr + "✅ تم تفريغ الإيموجيات.", reply_markup=S(get_back_keyboard("manage_emojis")))
+
+    # ---------- الروابط ----------
+    elif action == "manage_links":
+        links = ", ".join(cfg.get("banned_links", [])) or "لا توجد"
+        await safe_edit_text(
+            query.message,
+            hdr + f"🔗 **إعدادات الروابط المحظورة:**\n\nالقائمة الحالية:\n`{links}`",
+            reply_markup=S(get_links_keyboard(cfg))
+        )
+
+    elif action == "toggle_block_all_links":
+        cfg["block_all_links"] = not cfg.get("block_all_links", False)
+        save_data(bot_data)
+        await safe_edit_text(query.message, hdr + "✅ تم تحديث إعداد حظر جميع الروابط.", reply_markup=S(get_links_keyboard(cfg)))
+
+    elif action == "add_link":
+        WAITING_STATES[user_id] = "add_link"
+        await safe_edit_text(query.message, hdr + "✏️ **أرسل الرابط أو النطاق المراد حظره (مثال: example.com):**", reply_markup=S(get_back_keyboard("manage_links")))
+
+    elif action == "clear_links":
+        cfg["banned_links"] = []
+        save_data(bot_data)
+        await safe_edit_text(query.message, hdr + "✅ تم تفريغ قائمة الروابط المحظورة.", reply_markup=S(get_back_keyboard("manage_links")))
+
+    # ---------- الملصقات ----------
+    elif action == "manage_stickers":
+        await safe_edit_text(
+            query.message,
+            hdr + "🎭 **إعدادات حظر الملصقات والصور المتحركة:**",
+            reply_markup=S(get_stickers_keyboard(cfg))
+        )
+
+    elif action == "toggle_block_stickers":
+        cfg["block_stickers"] = not cfg.get("block_stickers", False)
+        save_data(bot_data)
+        await safe_edit_text(query.message, hdr + "✅ تم تحديث إعداد حظر الملصقات.", reply_markup=S(get_stickers_keyboard(cfg)))
+
+    elif action == "toggle_block_animated":
+        cfg["block_animated_stickers"] = not cfg.get("block_animated_stickers", False)
+        save_data(bot_data)
+        await safe_edit_text(query.message, hdr + "✅ تم تحديث إعداد حظر الملصقات المتحركة و GIF.", reply_markup=S(get_stickers_keyboard(cfg)))
+
+
+# ---------- الإذاعة: اختيار الهدف ----------
+async def show_broadcast_targets(query, context, user_id, bot_data):
+    """الخطوة الأولى لأي إذاعة: قائمة أزرار بالمجموعات/القنوات المسموح للمستخدم الإذاعة إليها (فحص حي)."""
+    groups = await filter_manageable(context, user_id, bot_data.get("groups", {}))
+    channels = await filter_manageable(context, user_id, bot_data.get("channels", {}))
+    is_main = is_main_admin(user_id)
+
+    if not groups and not channels:
+        await safe_edit_text(
+            query.message,
+            "❌ لا توجد مجموعات أو قنوات تملك صلاحية الإذاعة إليها حالياً.\n\n"
+            "يجب أن يكون البوت داخلها وأن تكون أنت مشرفاً فيها.",
+            reply_markup=get_back_keyboard()
+        )
+        return
+
+    keyboard = []
+    for g_id, g_title in groups.items():
+        keyboard.append([InlineKeyboardButton(f"👥 {g_title}", callback_data=f"bc_to_{g_id}")])
+    for c_id, c_title in channels.items():
+        if c_id in groups:
+            continue
+        keyboard.append([InlineKeyboardButton(f"📡 {c_title}", callback_data=f"bc_to_{c_id}")])
+    # خيارات الإذاعة العامة منفصلة وليست الافتراضية، وكلها تطلب تأكيداً قبل الإرسال
+    keyboard.append([InlineKeyboardButton("🌐 إذاعة للجميع (كل المجموعات والقنوات)", callback_data="bc_all")])
+    if is_main:
+        keyboard.append([InlineKeyboardButton("📡 إذاعة لكل القنوات فقط", callback_data="bc_channels")])
+    keyboard.append([InlineKeyboardButton("🔙 رجوع", callback_data="main_menu")])
+
+    await safe_edit_text(
+        query.message,
+        "🎯 **اختر الهدف الذي تريد الإذاعة إليه:**\n\n"
+        "تظهر هنا فقط المجموعات والقنوات التي أنت مشرف فيها. "
+        "خيار «إذاعة للجميع» منفصل ويطلب منك تأكيداً قبل الإرسال.",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+
+async def resolve_broadcast_targets(context: ContextTypes.DEFAULT_TYPE, user_id: int, bc_type: str, bot_data):
+    """
+    يحدد وجهات الإذاعة مع فحص الصلاحية الحي.
+    يعيد (قائمة المعرّفات، وصف الهدف)؛ والوصف None يعني أن المستخدم غير مخوّل لهذا الهدف.
+    """
+    is_main = is_main_admin(user_id)
+
+    if bc_type == "users":
+        if not is_main:
+            return [], None
+        users = list(bot_data.get("users", []))
+        return users, f"👤 مستخدمو البوت ({len(users)})"
+
+    if bc_type == "channels":
+        if not is_main:
+            return [], None
+        ids = list(bot_data.get("channels", {}).keys())
+        return ids, f"📡 كل القنوات ({len(ids)})"
+
+    if bc_type == "all":
+        groups = await filter_manageable(context, user_id, bot_data.get("groups", {}))
+        channels = await filter_manageable(context, user_id, bot_data.get("channels", {}))
+        ids = list(groups.keys()) + [c for c in channels.keys() if c not in groups]
+        return ids, f"🌐 الجميع ({len(groups)} مجموعة + {len(channels)} قناة)"
+
+    if bc_type.startswith("single_"):
+        tid = bc_type.replace("single_", "")
+        name = bot_data.get("groups", {}).get(tid) or bot_data.get("channels", {}).get(tid)
+        if name is None:
+            return [], None
+        if not await can_manage_group(context, user_id, tid):
+            return [], None
+        return [tid], f"🎯 {name}"
+
+    return [], None
+
+
 async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user_id = query.from_user.id
@@ -2026,14 +3041,19 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await query.answer()
 
-    # زر إلغاء الوضع الصامت يظهر داخل المجموعة، ومتاح لمشرفي المجموعة (وليس فقط أدمن البوت)
+    # زر إلغاء الوضع الصامت يظهر داخل المجموعة، ومتاح لمشرفي هذه المجموعة فعلياً (فحص حي)
     if action == "cancel_silent":
         chat_id = query.message.chat.id
-        if not await is_group_admin(context, chat_id, user_id):
-            await context.bot.answer_callback_query(query.id, "❌ هذا الزر مخصص لمشرفي المجموعة فقط.", show_alert=True)
+        allowed = is_main_admin(user_id) or await is_real_group_admin(context, chat_id, user_id)
+        if not allowed:
+            try:
+                await context.bot.answer_callback_query(query.id, "❌ هذا الزر مخصص لمشرفي المجموعة فقط.", show_alert=True)
+            except Exception:
+                pass
             return
         bot_data = load_data()
-        bot_data["silent_mode"]["until_timestamp"] = 0
+        cfg = ensure_group_cfg(bot_data, chat_id)
+        cfg["silent_mode"]["until_timestamp"] = 0
         save_data(bot_data)
         try:
             await query.message.edit_text("✅ تم إلغاء الوضع الصامت، يمكن للأعضاء الكتابة الآن.")
@@ -2045,12 +3065,53 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text("❌ عذراً، هذه اللوحة مخصصة للمشرفين فقط.")
         return
 
+    # الأزرار داخل لوحات المجموعات تحمل معرّف المجموعة بالشكل G<id>|<الإجراء>
+    gid_ctx = None
+    m = re.match(r"^G(-?\d+)\|(.+)$", action, re.DOTALL)
+    if m:
+        gid_ctx = m.group(1)
+        action = m.group(2)
+
+    # أي ضغطة زر تُلغي أي انتظار نص سابق (الأزرار التي تحتاج نصاً تعيد ضبط الحالة بنفسها بعد ذلك)
+    WAITING_STATES[user_id] = None
+
     bot_data = load_data()
+    is_main = is_main_admin(user_id)
+
+    # ---------- إعدادات خاصة بكل مجموعة: اختيار المجموعة أولاً ثم فحص الصلاحية على كل إجراء ----------
+    if is_scoped_action(action):
+        if not gid_ctx:
+            if action in SCOPE_ENTRY_ACTIONS:
+                await show_group_chooser(query, context, user_id, action, bot_data)
+            else:
+                await safe_edit_text(
+                    query.message,
+                    "⚠️ انتهت صلاحية هذه اللوحة، افتحها من جديد من القائمة الرئيسية.",
+                    reply_markup=get_back_keyboard()
+                )
+            return
+
+        if not await can_manage_group(context, user_id, gid_ctx):
+            CURRENT_GROUP.pop(user_id, None)
+            await safe_edit_text(query.message, NO_PERMISSION_TEXT, reply_markup=get_back_keyboard())
+            return
+
+        cfg = ensure_group_cfg(bot_data, gid_ctx)
+        CURRENT_GROUP[user_id] = gid_ctx
+        await scoped_action_handler(query, context, user_id, action, gid_ctx, bot_data, cfg, is_main)
+        return
+
+    # ---------- الاشتراك الإجباري: كل إجراء يحمل معرّف مجموعة يُفحص عليه الصلاحية ----------
+    fs_gid = fs_gid_from_action(action)
+    if fs_gid is not None and not await can_manage_group(context, user_id, fs_gid):
+        await safe_edit_text(query.message, NO_PERMISSION_TEXT, reply_markup=get_back_keyboard())
+        return
 
     if action == "main_menu":
         WAITING_STATES[user_id] = None
         TEMP_BROADCAST.pop(user_id, None)
-        await query.message.edit_text("أهلاً بك في لوحة التحكم الإدارية! 🛠️", reply_markup=get_main_admin_keyboard())
+        CURRENT_GROUP.pop(user_id, None)
+        await query.message.edit_text("أهلاً بك في لوحة التحكم الإدارية! 🛠️", reply_markup=get_main_admin_keyboard(is_main))
 
     elif action == "show_cmd_help":
         help_text = (
@@ -2070,22 +3131,26 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🏷️ **التاغ الجماعي (داخل المجموعة):**\n"
             "• ناد البوت داخل المجموعة بمنشن يوزره ثم كلمة النداء، مثال: `@يوزر_البوت طاق` "
             "(أو `/طاق` أو كلمة «طاق» وحدها). فيرد عليك البوت ليطلب رسالتك، ثم تختار الفئة "
-            "(آخر 7 / 20 / 30 / 60 يوماً أو الجميع)، ثم تضغط «🏷️ طاق».\n"
+            "(آخر 7 / 20 / 30 / 60 يوماً أو الجميع أو «🌐 تاغ الكل»)، ثم تضغط «🏷️ طاق».\n"
+            "• 🌐 **تاغ الكل:** منشن كل أعضاء المجموعة (لمشرفي المجموعة فقط) من زر «تاغ الكل» في القائمة، "
+            "أو مباشرة بالأمر `/tageveryone` أو `/طاق_الكل`.\n"
             "• يمكنك كتابة الرسالة بعد الكلمة مباشرة، أو الرد بالنداء على رسالة ليُستخدم نصها.\n"
-            "• كلمات النداء قابلة للتغيير من زر «🏷️ إعدادات منادات التاغ» في هذه اللوحة.\n"
+            "• كلمات النداء قابلة للتغيير لكل مجموعة من زر «🏷️ إعدادات منادات التاغ» في هذه اللوحة.\n"
             f"• يُمنشَن {TAG_BATCH_SIZE} أعضاء في كل رسالة، ويظهر زر «🛑 إلغاء التاغ» لمشرفي البوت والمجموعة فقط.\n"
             "• يعتمد التاغ على الأعضاء الذين رصدهم البوت (آخر رسالة كتبوها)، فيبدأ الرصد من لحظة تشغيل هذه الميزة.\n\n"
-            "📣 **تثبيت الإذاعة:** في آخر خطوة قبل الإرسال تختار بين «إرسال عادي» و«إرسال مع تثبيت».\n\n"
+            "📣 **الإذاعة:** تختار أولاً الهدف (مجموعة/قناة) ثم تكتب الرسالة ثم تؤكد الإرسال. "
+            "خيار «إذاعة للجميع» منفصل ويطلب تأكيداً إضافياً، وفي آخر خطوة تختار بين «إرسال عادي» و«إرسال مع تثبيت».\n\n"
             "🆘 **نداء الاستغاثة:** إذا كتب الأعضاء كلمة النداء المحددة عدداً من المرات المتتالية "
-            "داخل المجموعة المستهدفة، يتم تفعيل الوضع الصامت تلقائياً."
+            "داخل المجموعة، يتم تفعيل الوضع الصامت تلقائياً."
         )
         await safe_edit_text(query.message, help_text, reply_markup=get_back_keyboard())
 
     # ---------- الإحصائيات وسجل المجموعات (جديد) ----------
     elif action == "show_stats":
         try:
+            allowed = await allowed_group_ids(context, user_id, bot_data)
             await query.message.edit_text(
-                build_stats_html(bot_data),
+                build_stats_html(bot_data, allowed),
                 parse_mode='HTML',
                 reply_markup=get_back_keyboard(),
                 disable_web_page_preview=True
@@ -2094,184 +3159,12 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logging.exception("فشل عرض الإحصائيات")
             await query.message.edit_text("❌ تعذّر عرض الإحصائيات حالياً.", reply_markup=get_back_keyboard())
 
-    # ---------- الإشعارات والحماية المتقدمة (جديد) ----------
-    elif action == "manage_settings":
-        await safe_edit_text(query.message, get_settings_text(), reply_markup=get_settings_keyboard(bot_data))
-
-    elif action.startswith("cfg_toggle_"):
-        key = action.replace("cfg_toggle_", "")
-        if key in DEFAULT_SETTINGS and isinstance(DEFAULT_SETTINGS[key], bool):
-            bot_data["settings"][key] = not bot_data["settings"].get(key, DEFAULT_SETTINGS[key])
-            save_data(bot_data)
-        await safe_edit_text(query.message, get_settings_text(), reply_markup=get_settings_keyboard(bot_data))
-
-    elif action == "cfg_strikes_limit":
-        WAITING_STATES[user_id] = "cfg_strikes_limit"
-        await query.message.edit_text(
-            "🔢 **أرسل عدد المخالفات التي يُكتم بعدها العضو تلقائياً (رقم):**",
-            parse_mode='Markdown',
-            reply_markup=get_back_keyboard("manage_settings")
-        )
-
-    elif action == "cfg_strikes_minutes":
-        WAITING_STATES[user_id] = "cfg_strikes_minutes"
-        await query.message.edit_text(
-            "⏱️ **أرسل مدة الكتم التلقائي بالدقائق (رقم):**",
-            parse_mode='Markdown',
-            reply_markup=get_back_keyboard("manage_settings")
-        )
-
-    # ---------- بوتات الإنلاين المسموحة (جديد) ----------
-    elif action == "manage_inline_bots":
-        WAITING_STATES[user_id] = None
-        await safe_edit_text(query.message, get_inline_bots_text(bot_data), reply_markup=get_inline_bots_keyboard())
-
-    elif action == "inline_bot_add":
-        WAITING_STATES[user_id] = "add_inline_bot"
-        await safe_edit_text(
-            query.message,
-            "✏️ **أرسل يوزر بوت الإنلاين المسموح (مثال: @gif):**",
-            reply_markup=get_back_keyboard("manage_inline_bots")
-        )
-
-    elif action == "inline_bot_clear":
-        bot_data["allowed_inline_bots"] = []
-        save_data(bot_data)
-        await safe_edit_text(query.message, get_inline_bots_text(bot_data), reply_markup=get_inline_bots_keyboard())
-
-    # ---------- أوامر مسح الرسائل (جديد) ----------
-    elif action == "manage_purge":
-        WAITING_STATES[user_id] = None
-        await safe_edit_text(query.message, get_purge_text(bot_data), reply_markup=get_purge_keyboard(bot_data))
-
-    elif action == "purge_add":
-        WAITING_STATES[user_id] = "add_purge_cmd"
-        await safe_edit_text(
-            query.message,
-            "✏️ **أرسل كلمة أو عبارة أمر المسح الجديد (بدون الرقم).**\n\n"
-            "مثال: إذا أرسلت `نظف` فسيصبح الأمر داخل المجموعة: `نظف 100`",
-            reply_markup=get_back_keyboard("manage_purge")
-        )
-
-    elif action.startswith("purge_del_"):
-        try:
-            idx = int(action.replace("purge_del_", ""))
-        except ValueError:
-            idx = -1
-        cmds = get_purge_commands(bot_data)
-        if len(cmds) <= 1:
-            await safe_edit_text(
-                query.message,
-                "⚠️ لا يمكن حذف آخر أمر مسح متبقٍ. أضف أمراً جديداً أولاً ثم احذف القديم.\n\n" + get_purge_text(bot_data),
-                reply_markup=get_purge_keyboard(bot_data)
-            )
-            return
-        if 0 <= idx < len(cmds):
-            removed_cmd = cmds.pop(idx)
-            bot_data["purge_commands"] = cmds
-            save_data(bot_data)
-            await safe_edit_text(
-                query.message,
-                f"✅ تم حذف الأمر: {removed_cmd}\n\n" + get_purge_text(bot_data),
-                reply_markup=get_purge_keyboard(bot_data)
-            )
-        else:
-            await safe_edit_text(query.message, get_purge_text(bot_data), reply_markup=get_purge_keyboard(bot_data))
-
-    elif action == "purge_reset":
-        bot_data["purge_commands"] = list(DEFAULT_PURGE_COMMANDS)
-        save_data(bot_data)
-        await safe_edit_text(
-            query.message,
-            "✅ تمت استعادة أوامر المسح الافتراضية.\n\n" + get_purge_text(bot_data),
-            reply_markup=get_purge_keyboard(bot_data)
-        )
-
-    # ---------- إعدادات منادات التاغ (جديد) ----------
-    elif action == "manage_tag_calls":
-        WAITING_STATES[user_id] = None
-        await safe_edit_text(
-            query.message,
-            get_tag_calls_text(bot_data, context.bot.username),
-            reply_markup=get_tag_calls_keyboard(bot_data)
-        )
-
-    elif action == "tcall_add":
-        WAITING_STATES[user_id] = "add_tag_call"
-        await safe_edit_text(
-            query.message,
-            "✏️ **أرسل كلمة النداء الجديدة** (كلمة أو عبارة قصيرة حتى 20 حرفاً، بدون رموز خاصة)\n\n"
-            "مثال: إذا أرسلت `نادي` فسيصبح النداء داخل المجموعة: `@يوزر_البوت نادي`",
-            reply_markup=get_back_keyboard("manage_tag_calls")
-        )
-
-    elif action.startswith("tcall_edit_"):
-        try:
-            idx = int(action.replace("tcall_edit_", ""))
-        except ValueError:
-            idx = -1
-        calls = get_tag_calls(bot_data)
-        if 0 <= idx < len(calls):
-            WAITING_STATES[user_id] = f"edit_tag_call_{idx}"
-            await safe_edit_text(
-                query.message,
-                f"✏️ **أرسل الاسم الجديد بدل كلمة النداء** `{calls[idx]}`",
-                reply_markup=get_back_keyboard("manage_tag_calls")
-            )
-        else:
-            await safe_edit_text(query.message, get_tag_calls_text(bot_data, context.bot.username), reply_markup=get_tag_calls_keyboard(bot_data))
-
-    elif action.startswith("tcall_del_"):
-        try:
-            idx = int(action.replace("tcall_del_", ""))
-        except ValueError:
-            idx = -1
-        calls = get_tag_calls(bot_data)
-        if len(calls) <= 1:
-            await safe_edit_text(
-                query.message,
-                "⚠️ لا يمكن حذف آخر كلمة نداء متبقية. أضف كلمة جديدة أولاً ثم احذف القديمة.\n\n"
-                + get_tag_calls_text(bot_data, context.bot.username),
-                reply_markup=get_tag_calls_keyboard(bot_data)
-            )
-            return
-        if 0 <= idx < len(calls):
-            removed_call = calls.pop(idx)
-            bot_data["tag_calls"] = calls
-            save_data(bot_data)
-            invalidate_tag_cfg()
-            await safe_edit_text(
-                query.message,
-                f"✅ تم حذف كلمة النداء: {removed_call}\n\n" + get_tag_calls_text(bot_data, context.bot.username),
-                reply_markup=get_tag_calls_keyboard(bot_data)
-            )
-        else:
-            await safe_edit_text(query.message, get_tag_calls_text(bot_data, context.bot.username), reply_markup=get_tag_calls_keyboard(bot_data))
-
-    elif action == "tcall_toggle_mention":
-        bot_data["tag_require_mention"] = not bot_data.get("tag_require_mention", False)
-        save_data(bot_data)
-        invalidate_tag_cfg()
-        await safe_edit_text(
-            query.message,
-            get_tag_calls_text(bot_data, context.bot.username),
-            reply_markup=get_tag_calls_keyboard(bot_data)
-        )
-
-    elif action == "tcall_reset":
-        bot_data["tag_calls"] = list(DEFAULT_TAG_CALLS)
-        bot_data["tag_require_mention"] = False
-        save_data(bot_data)
-        invalidate_tag_cfg()
-        await safe_edit_text(
-            query.message,
-            "✅ تمت استعادة كلمات النداء الافتراضية.\n\n" + get_tag_calls_text(bot_data, context.bot.username),
-            reply_markup=get_tag_calls_keyboard(bot_data)
-        )
-
     # ---------- إخراج البوت من مجموعة عبر الإشعار (جديد) ----------
     elif action.startswith("leave_ask_"):
         gid = action.replace("leave_ask_", "")
+        if not await can_manage_group(context, user_id, gid):
+            await safe_reply_text(query.message, NO_PERMISSION_TEXT)
+            return
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("✅ نعم، غادر الآن", callback_data=f"leave_do_{gid}")],
             [InlineKeyboardButton("❌ تراجع", callback_data="dismiss_msg")]
@@ -2284,6 +3177,9 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif action.startswith("leave_do_"):
         gid = action.replace("leave_do_", "")
+        if not await can_manage_group(context, user_id, gid):
+            await safe_edit_text(query.message, NO_PERMISSION_TEXT)
+            return
         try:
             await context.bot.leave_chat(int(gid))
             await query.message.edit_text("✅ غادر البوت الدردشة بنجاح.")
@@ -2296,186 +3192,31 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
-    # ---------- الوضع الصامت ----------
-    elif action == "manage_silent":
-        s = bot_data.get("silent_mode", {})
-        target = s.get("target_group")
-        target_name = bot_data.get("groups", {}).get(str(target), "غير محددة ❌") if target else "غير محددة ❌"
-        msg = (
-            "🔇 **إعدادات الوضع الصامت:**\n\n"
-            f"• المجموعة المستهدفة: {target_name}\n"
-            f"• التفعيل التلقائي: {'تفعيل' if s.get('enabled') else 'تعطيل'}\n"
-            f"• الجدول اليومي: من `{s.get('start_time')}` إلى `{s.get('end_time')}`\n"
-            f"• رسالة التنبيه:\n_{s.get('custom_message')}_"
-        )
-        await query.message.edit_text(msg, parse_mode='Markdown', reply_markup=get_silent_keyboard(bot_data))
-
-    elif action == "silent_select_target":
-        if not bot_data.get("groups"):
-            await query.message.edit_text("❌ لا توجد مجموعات مسجلة بعد.", reply_markup=get_back_keyboard("manage_silent"))
-            return
-        await query.message.edit_text(
-            "🎯 **اختر المجموعة التي سيُطبَّق عليها الوضع الصامت:**",
-            parse_mode='Markdown',
-            reply_markup=get_groups_selection_keyboard(bot_data, "silent_target_", "manage_silent")
-        )
-
-    elif action.startswith("silent_target_"):
-        target_id = action.replace("silent_target_", "")
-        bot_data["silent_mode"]["target_group"] = target_id
-        save_data(bot_data)
-        await query.message.edit_text("✅ تم تحديد المجموعة المستهدفة للوضع الصامت بنجاح.", reply_markup=get_silent_keyboard(bot_data))
-
-    elif action == "toggle_silent":
-        if not bot_data["silent_mode"].get("target_group"):
-            await query.message.edit_text(
-                "❌ يجب تحديد المجموعة المستهدفة أولاً قبل تفعيل الوضع الصامت.",
-                reply_markup=get_silent_keyboard(bot_data)
-            )
-            return
-        bot_data["silent_mode"]["enabled"] = not bot_data["silent_mode"].get("enabled", False)
-        save_data(bot_data)
-        await query.message.edit_text("تم تغيير حالة الوضع الصامت بنجاح!", reply_markup=get_silent_keyboard(bot_data))
-
-    elif action == "silent_durations":
-        if not bot_data["silent_mode"].get("target_group"):
-            await query.message.edit_text(
-                "❌ يجب تحديد المجموعة المستهدفة أولاً.",
-                reply_markup=get_silent_keyboard(bot_data)
-            )
-            return
-        await query.message.edit_text("⏱️ **اختر مدة الوضع الصامت المباشر:**", reply_markup=get_durations_keyboard())
-
-    elif action.startswith("dur_"):
-        target = bot_data["silent_mode"].get("target_group")
-        if not target:
-            await query.message.edit_text(
-                "❌ يجب تحديد المجموعة المستهدفة أولاً.",
-                reply_markup=get_silent_keyboard(bot_data)
-            )
-            return
-
-        minutes = int(action.replace("dur_", ""))
-        until_ts = int((datetime.now() + timedelta(minutes=minutes)).timestamp())
-        bot_data["silent_mode"]["until_timestamp"] = until_ts
-        bot_data["silent_mode"]["enabled"] = True
-        save_data(bot_data)
-
-        custom_msg = bot_data["silent_mode"].get("custom_message", "")
-        try:
-            await context.bot.send_message(
-                chat_id=int(target),
-                text=f"🔇 **تم تفعيل الوضع الصامت لمدة {minutes} دقيقة!**\n\n{custom_msg}",
-                parse_mode='Markdown'
-            )
-        except Exception:
-            pass
-
-        await query.message.edit_text(f"✅ تم تفعيل الوضع الصامت لمدة {minutes} دقيقة بنجاح!", reply_markup=get_silent_keyboard(bot_data))
-
-    elif action == "set_silent_schedule":
-        if not bot_data["silent_mode"].get("target_group"):
-            await query.message.edit_text(
-                "❌ يجب تحديد المجموعة المستهدفة أولاً.",
-                reply_markup=get_silent_keyboard(bot_data)
-            )
-            return
-        WAITING_STATES[user_id] = "set_schedule"
-        await query.message.edit_text(
-            "⏰ **أرسل وقت البدء والانتهاء للوضع الصامت بالشكل التالي:**\n\n"
-            "`22:00-07:00`\n"
-            "(مع الأخذ بالاعتبار نظام 24 ساعة)",
-            parse_mode='Markdown',
-            reply_markup=get_back_keyboard("manage_silent")
-        )
-
-    elif action == "edit_silent_msg":
-        WAITING_STATES[user_id] = "set_silent_msg"
-        await query.message.edit_text("✏️ **أرسل الرسالة التوضيحية الجديدة للوضع الصامت:**", reply_markup=get_back_keyboard("manage_silent"))
-
-    # ---------- نداء الاستغاثة ----------
-    elif action == "manage_rescue":
-        r = bot_data.get("rescue_mode", {})
-        target = r.get("target_group")
-        target_name = bot_data.get("groups", {}).get(str(target), "غير محددة ❌") if target else "غير محددة ❌"
-        msg = (
-            "🆘 **إعدادات نداء الاستغاثة:**\n\n"
-            f"• المجموعة المستهدفة: {target_name}\n"
-            f"• الحالة: {'مفعل' if r.get('enabled') else 'معطل'}\n"
-            f"• كلمة النداء: `{r.get('keyword')}`\n"
-            f"• عدد النداءات المطلوبة: {r.get('threshold')}\n"
-            f"• مدة الصمت التلقائي: {r.get('duration_minutes')} دقيقة\n"
-            f"• رسالة النداء:\n_{r.get('message')}_\n\n"
-            "عند تكرار كلمة النداء من الأعضاء بالعدد المحدد، يتم تفعيل الوضع الصامت تلقائياً في المجموعة المستهدفة."
-        )
-        await query.message.edit_text(msg, parse_mode='Markdown', reply_markup=get_rescue_keyboard(bot_data))
-
-    elif action == "rescue_select_target":
-        if not bot_data.get("groups"):
-            await query.message.edit_text("❌ لا توجد مجموعات مسجلة بعد.", reply_markup=get_back_keyboard("manage_rescue"))
-            return
-        await query.message.edit_text(
-            "🎯 **اختر المجموعة التي سيعمل بها نداء الاستغاثة:**",
-            parse_mode='Markdown',
-            reply_markup=get_groups_selection_keyboard(bot_data, "rescue_target_", "manage_rescue")
-        )
-
-    elif action.startswith("rescue_target_"):
-        target_id = action.replace("rescue_target_", "")
-        bot_data["rescue_mode"]["target_group"] = target_id
-        RESCUE_TRACK.pop(int(target_id), None)
-        save_data(bot_data)
-        await query.message.edit_text("✅ تم تحديد المجموعة المستهدفة لنداء الاستغاثة بنجاح.", reply_markup=get_rescue_keyboard(bot_data))
-
-    elif action == "rescue_toggle":
-        if not bot_data["rescue_mode"].get("target_group"):
-            await query.message.edit_text(
-                "❌ يجب تحديد المجموعة المستهدفة أولاً قبل التفعيل.",
-                reply_markup=get_rescue_keyboard(bot_data)
-            )
-            return
-        bot_data["rescue_mode"]["enabled"] = not bot_data["rescue_mode"].get("enabled", False)
-        save_data(bot_data)
-        await query.message.edit_text("تم تغيير حالة نداء الاستغاثة بنجاح!", reply_markup=get_rescue_keyboard(bot_data))
-
-    elif action == "rescue_set_keyword":
-        WAITING_STATES[user_id] = "rescue_set_keyword"
-        await query.message.edit_text("🗣️ **أرسل كلمة أو عبارة النداء الجديدة:**", reply_markup=get_back_keyboard("manage_rescue"))
-
-    elif action == "rescue_set_threshold":
-        WAITING_STATES[user_id] = "rescue_set_threshold"
-        await query.message.edit_text("🔢 **أرسل عدد مرات النداء المطلوبة لتفعيل الوضع الصامت (رقم):**", reply_markup=get_back_keyboard("manage_rescue"))
-
-    elif action == "rescue_set_duration":
-        WAITING_STATES[user_id] = "rescue_set_duration"
-        await query.message.edit_text("⏱️ **أرسل مدة الوضع الصامت بالدقائق (رقم):**", reply_markup=get_back_keyboard("manage_rescue"))
-
-    elif action == "rescue_set_message":
-        WAITING_STATES[user_id] = "rescue_set_message"
-        await query.message.edit_text("✏️ **أرسل رسالة النداء الجديدة التي تظهر عند تفعيل الوضع الصامت تلقائياً:**", reply_markup=get_back_keyboard("manage_rescue"))
-
     # ---------- الاشتراك الإجباري ----------
     elif action == "manage_force_sub":
+        allowed = await allowed_group_ids(context, user_id, bot_data)
         await query.message.edit_text(
             "📢 **إدارة الاشتراك الإجباري**\n\n"
             "من هنا يمكنك تفعيل الاشتراك الإجباري بشكل مستقل لكل مجموعة على حدة، بحيث يُطلب من "
             "الأعضاء الاشتراك في قناة محددة (خاصة بتلك المجموعة) قبل السماح لهم بالكتابة.\n\n"
             "💡 تُرسل رسالة التنبيه مع منشن (تاغ) للعضو المعني ليعلم أنها موجهة له خصيصاً.",
             parse_mode='Markdown',
-            reply_markup=get_force_sub_list_keyboard(bot_data)
+            reply_markup=get_force_sub_list_keyboard(bot_data, allowed)
         )
 
     elif action == "fs_add_new":
-        if not bot_data.get("groups"):
+        allowed = await allowed_group_ids(context, user_id, bot_data)
+        visible = bot_data.get("groups", {}) if allowed is None else {g: t for g, t in bot_data.get("groups", {}).items() if g in allowed}
+        if not visible:
             await query.message.edit_text(
-                "❌ لا توجد مجموعات مسجلة بعد. أضف البوت إلى مجموعة أولاً ثم أعد المحاولة.",
+                "❌ لا توجد مجموعات تملك صلاحية إدارتها. أضف البوت إلى مجموعة أنت مشرف فيها أولاً ثم أعد المحاولة.",
                 reply_markup=get_back_keyboard("manage_force_sub")
             )
             return
         await query.message.edit_text(
             "🎯 **اختر المجموعة التي تريد تفعيل الاشتراك الإجباري لها:**",
             parse_mode='Markdown',
-            reply_markup=get_force_sub_new_group_keyboard(bot_data)
+            reply_markup=get_force_sub_new_group_keyboard(bot_data, allowed)
         )
 
     elif action.startswith("fs_new_group_"):
@@ -2508,7 +3249,8 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         gid = action.replace("fs_manage_", "")
         cfg = bot_data.get("force_sub_groups", {}).get(gid)
         if not cfg:
-            await query.message.edit_text("❌ لا يوجد إعداد لهذه المجموعة.", reply_markup=get_force_sub_list_keyboard(bot_data))
+            allowed = await allowed_group_ids(context, user_id, bot_data)
+            await query.message.edit_text("❌ لا يوجد إعداد لهذه المجموعة.", reply_markup=get_force_sub_list_keyboard(bot_data, allowed))
             return
         await safe_edit_text(
             query.message,
@@ -2520,7 +3262,8 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         gid = action.replace("fs_toggle_", "")
         cfg = bot_data.get("force_sub_groups", {}).get(gid)
         if not cfg:
-            await query.message.edit_text("❌ لا يوجد إعداد لهذه المجموعة.", reply_markup=get_force_sub_list_keyboard(bot_data))
+            allowed = await allowed_group_ids(context, user_id, bot_data)
+            await query.message.edit_text("❌ لا يوجد إعداد لهذه المجموعة.", reply_markup=get_force_sub_list_keyboard(bot_data, allowed))
             return
         cfg["enabled"] = not cfg.get("enabled", False)
         cfg["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -2536,7 +3279,8 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         gid = action.replace("fs_disable_", "")
         cfg = bot_data.get("force_sub_groups", {}).get(gid)
         if not cfg:
-            await query.message.edit_text("❌ لا يوجد إعداد لهذه المجموعة.", reply_markup=get_force_sub_list_keyboard(bot_data))
+            allowed = await allowed_group_ids(context, user_id, bot_data)
+            await query.message.edit_text("❌ لا يوجد إعداد لهذه المجموعة.", reply_markup=get_force_sub_list_keyboard(bot_data, allowed))
             return
         cfg["enabled"] = False
         cfg["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -2550,7 +3294,8 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action.startswith("fs_edit_channel_"):
         gid = action.replace("fs_edit_channel_", "")
         if gid not in bot_data.get("force_sub_groups", {}):
-            await query.message.edit_text("❌ لا يوجد إعداد لهذه المجموعة.", reply_markup=get_force_sub_list_keyboard(bot_data))
+            allowed = await allowed_group_ids(context, user_id, bot_data)
+            await query.message.edit_text("❌ لا يوجد إعداد لهذه المجموعة.", reply_markup=get_force_sub_list_keyboard(bot_data, allowed))
             return
         WAITING_STATES[user_id] = f"fs_forward_channel_{gid}"
         await query.message.edit_text(
@@ -2563,31 +3308,64 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         gid = action.replace("fs_delete_confirm_", "")
         bot_data.get("force_sub_groups", {}).pop(gid, None)
         save_data(bot_data)
-        await query.message.edit_text("✅ تم حذف إعداد الاشتراك الإجباري لهذه المجموعة.", reply_markup=get_force_sub_list_keyboard(bot_data))
+        allowed = await allowed_group_ids(context, user_id, bot_data)
+        await query.message.edit_text("✅ تم حذف إعداد الاشتراك الإجباري لهذه المجموعة.", reply_markup=get_force_sub_list_keyboard(bot_data, allowed))
 
     elif action.startswith("fs_delete_"):
         gid = action.replace("fs_delete_", "")
         if gid not in bot_data.get("force_sub_groups", {}):
-            await query.message.edit_text("❌ لا يوجد إعداد لهذه المجموعة.", reply_markup=get_force_sub_list_keyboard(bot_data))
+            allowed = await allowed_group_ids(context, user_id, bot_data)
+            await query.message.edit_text("❌ لا يوجد إعداد لهذه المجموعة.", reply_markup=get_force_sub_list_keyboard(bot_data, allowed))
             return
         await query.message.edit_text(
             "⚠️ هل أنت متأكد من حذف إعداد الاشتراك الإجباري لهذه المجموعة؟",
             reply_markup=get_force_sub_delete_confirm_keyboard(gid)
         )
 
-    # ---------- الإذاعات ----------
+    # ---------- الإذاعات: اختيار الهدف ← كتابة الرسالة ← تأكيد ← إرسال ----------
+    elif action in ("bc_start", "bc_single_select"):
+        await show_broadcast_targets(query, context, user_id, bot_data)
+
+    elif action.startswith("bc_to_"):
+        target_id = action.replace("bc_to_", "")
+        name = bot_data.get("groups", {}).get(target_id) or bot_data.get("channels", {}).get(target_id)
+        if name is None:
+            await safe_edit_text(query.message, "❌ هذا الهدف لم يعد مسجلاً (ربما أُخرج البوت منه).", reply_markup=get_back_keyboard("bc_start"))
+            return
+        if not await can_manage_group(context, user_id, target_id):
+            await safe_edit_text(query.message, NO_PERMISSION_TEXT, reply_markup=get_back_keyboard("bc_start"))
+            return
+        WAITING_STATES[user_id] = f"bc_msg_single_{target_id}"
+        await safe_edit_text(
+            query.message,
+            f"📝 **أرسل منشور الإذاعة إلى:** {escape_markdown(name)}",
+            reply_markup=get_back_keyboard()
+        )
+
     elif action == "bc_all":
+        targets, desc = await resolve_broadcast_targets(context, user_id, "all", bot_data)
+        if not targets:
+            await safe_edit_text(query.message, "❌ لا توجد وجهات متاحة للإذاعة العامة.", reply_markup=get_back_keyboard("bc_start"))
+            return
         WAITING_STATES[user_id] = "bc_msg_all"
-        await query.message.edit_text(
-            "📝 **أرسل الآن منشور الإذاعة العامة، وسيصل إلى جميع المجموعات دفعة واحدة:**",
+        await safe_edit_text(
+            query.message,
+            f"📝 **أرسل الآن منشور الإذاعة للجميع** ({escape_markdown(desc)}).\n\n"
+            "⚠️ سيُطلب منك تأكيد قبل الإرسال.",
             reply_markup=get_back_keyboard()
         )
 
     elif action == "bc_users":
+        if not is_main:
+            await safe_edit_text(query.message, NO_PERMISSION_TEXT, reply_markup=get_back_keyboard())
+            return
         WAITING_STATES[user_id] = "bc_msg_users"
         await query.message.edit_text("📝 **أرسل الآن منشور الإذاعة الخاص للمستخدمين:**", reply_markup=get_back_keyboard())
 
     elif action == "bc_channels":
+        if not is_main:
+            await safe_edit_text(query.message, NO_PERMISSION_TEXT, reply_markup=get_back_keyboard())
+            return
         if not bot_data.get("channels"):
             await query.message.edit_text(
                 "❌ لا توجد قنوات مسجلة للإذاعة بعد.\n\n"
@@ -2601,20 +3379,6 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"📝 **أرسل الآن منشور الإذاعة للقنوات ({len(bot_data.get('channels', {}))} قناة مسجلة):**",
             reply_markup=get_back_keyboard()
         )
-
-    elif action == "bc_single_select":
-        groups = bot_data.get("groups", {})
-        if not groups:
-            await query.message.edit_text("❌ لا توجد مجموعات مسجلة.", reply_markup=get_back_keyboard())
-            return
-        keyboard = [[InlineKeyboardButton(f"👥 {g_title}", callback_data=f"bc_to_{g_id}")] for g_id, g_title in groups.items()]
-        keyboard.append([InlineKeyboardButton("🔙 رجوع", callback_data="main_menu")])
-        await query.message.edit_text("🎯 **اختر المجموعة المستهدفة:**", reply_markup=InlineKeyboardMarkup(keyboard))
-
-    elif action.startswith("bc_to_"):
-        target_g_id = action.replace("bc_to_", "")
-        WAITING_STATES[user_id] = f"bc_msg_single_{target_g_id}"
-        await query.message.edit_text("📝 **أرسل منشور الإذاعة للمجموعة المحددة:**", reply_markup=get_back_keyboard())
 
     elif action == "btn_add_yes":
         WAITING_STATES[user_id] = "wait_for_btn_format"
@@ -2637,89 +3401,44 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif action in ("bc_send_normal", "bc_send_pin"):
         data_bc = TEMP_BROADCAST.get(user_id)
-        stored_markup = data_bc.get("markup") if data_bc else None
-        await execute_broadcast(context, user_id, query.message, stored_markup, pin=(action == "bc_send_pin"))
+        if not data_bc:
+            await safe_edit_text(query.message, "❌ حدث خطأ، أعد المحاولة من القائمة الرئيسية.", reply_markup=get_back_keyboard())
+            return
+        pin = (action == "bc_send_pin")
+        stored_markup = data_bc.get("markup")
+
+        if data_bc.get("type") in ("all", "channels", "users"):
+            # الإذاعة العامة (للجميع) لا تُرسل قبل تأكيد صريح إضافي
+            data_bc["pin"] = pin
+            confirm_kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ نعم، أرسل الآن", callback_data="bc_confirm_send")],
+                [InlineKeyboardButton("❌ إلغاء الإذاعة", callback_data="main_menu")]
+            ])
+            await safe_edit_text(
+                query.message,
+                "⚠️ **تأكيد الإذاعة العامة**\n\n"
+                f"🎯 **الهدف:** {escape_markdown(data_bc.get('target_desc') or '')}\n"
+                f"📌 **التثبيت:** {'نعم' if pin else 'لا'}\n\n"
+                "ستُرسل الرسالة إلى جميع الوجهات أعلاه ولا يمكن التراجع عن ذلك. هل أنت متأكد؟",
+                reply_markup=confirm_kb
+            )
+            return
+
+        await execute_broadcast(context, user_id, query.message, stored_markup, pin=pin)
+
+    elif action == "bc_confirm_send":
+        data_bc = TEMP_BROADCAST.get(user_id)
+        if not data_bc:
+            await safe_edit_text(query.message, "❌ حدث خطأ، أعد المحاولة من القائمة الرئيسية.", reply_markup=get_back_keyboard())
+            return
+        await execute_broadcast(context, user_id, query.message, data_bc.get("markup"), pin=bool(data_bc.get("pin")))
 
     elif action == "add_admin":
+        if not is_main:
+            await safe_edit_text(query.message, "⛔ إضافة المشرفين متاحة للمشرف الرئيسي فقط.", reply_markup=get_back_keyboard())
+            return
         WAITING_STATES[user_id] = "add_admin"
         await query.message.edit_text("👤 **أرسل ID المشرف الجديد:**", reply_markup=get_back_keyboard())
-
-    # ---------- الكلمات ----------
-    elif action == "manage_words":
-        words = ", ".join(bot_data.get("words", [])) or "لا توجد"
-        keyboard = [
-            [InlineKeyboardButton("➕ إضافة كلمة", callback_data="add_word"), InlineKeyboardButton("🗑️ مسح الكل", callback_data="clear_words")],
-            [InlineKeyboardButton("🔙 رجوع", callback_data="main_menu")]
-        ]
-        await query.message.edit_text(f"⛔ **الكلمات المحظورة:**\n`{words}`", parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(keyboard))
-
-    elif action == "add_word":
-        WAITING_STATES[user_id] = "add_word"
-        await query.message.edit_text("✏️ **أرسل الكلمة المحظورة:**", reply_markup=get_back_keyboard("manage_words"))
-
-    elif action == "clear_words":
-        bot_data["words"] = []
-        save_data(bot_data)
-        await query.message.edit_text("✅ تم تفريغ الكلمات.", reply_markup=get_back_keyboard("manage_words"))
-
-    # ---------- الإيموجيات ----------
-    elif action == "manage_emojis":
-        emojis = " ".join(bot_data.get("emojis", [])) or "لا توجد"
-        keyboard = [
-            [InlineKeyboardButton("➕ إضافة إيموجي", callback_data="add_emoji"), InlineKeyboardButton("🗑️ مسح الكل", callback_data="clear_emojis")],
-            [InlineKeyboardButton("🔙 رجوع", callback_data="main_menu")]
-        ]
-        await query.message.edit_text(f"😀 **الإيموجيات المحظورة:**\n{emojis}", reply_markup=InlineKeyboardMarkup(keyboard))
-
-    elif action == "add_emoji":
-        WAITING_STATES[user_id] = "add_emoji"
-        await query.message.edit_text("✏️ **أرسل الإيموجي المحظور:**", reply_markup=get_back_keyboard("manage_emojis"))
-
-    elif action == "clear_emojis":
-        bot_data["emojis"] = []
-        save_data(bot_data)
-        await query.message.edit_text("✅ تم تفريغ الإيموجيات.", reply_markup=get_back_keyboard("manage_emojis"))
-
-    # ---------- الروابط ----------
-    elif action == "manage_links":
-        links = ", ".join(bot_data.get("banned_links", [])) or "لا توجد"
-        await query.message.edit_text(
-            f"🔗 **إعدادات الروابط المحظورة:**\n\nالقائمة الحالية:\n`{links}`",
-            parse_mode='Markdown',
-            reply_markup=get_links_keyboard(bot_data)
-        )
-
-    elif action == "toggle_block_all_links":
-        bot_data["block_all_links"] = not bot_data.get("block_all_links", False)
-        save_data(bot_data)
-        await query.message.edit_text("✅ تم تحديث إعداد حظر جميع الروابط.", reply_markup=get_links_keyboard(bot_data))
-
-    elif action == "add_link":
-        WAITING_STATES[user_id] = "add_link"
-        await query.message.edit_text("✏️ **أرسل الرابط أو النطاق المراد حظره (مثال: example.com):**", reply_markup=get_back_keyboard("manage_links"))
-
-    elif action == "clear_links":
-        bot_data["banned_links"] = []
-        save_data(bot_data)
-        await query.message.edit_text("✅ تم تفريغ قائمة الروابط المحظورة.", reply_markup=get_back_keyboard("manage_links"))
-
-    # ---------- الملصقات ----------
-    elif action == "manage_stickers":
-        await query.message.edit_text(
-            "🎭 **إعدادات حظر الملصقات والصور المتحركة:**",
-            parse_mode='Markdown',
-            reply_markup=get_stickers_keyboard(bot_data)
-        )
-
-    elif action == "toggle_block_stickers":
-        bot_data["block_stickers"] = not bot_data.get("block_stickers", False)
-        save_data(bot_data)
-        await query.message.edit_text("✅ تم تحديث إعداد حظر الملصقات.", reply_markup=get_stickers_keyboard(bot_data))
-
-    elif action == "toggle_block_animated":
-        bot_data["block_animated_stickers"] = not bot_data.get("block_animated_stickers", False)
-        save_data(bot_data)
-        await query.message.edit_text("✅ تم تحديث إعداد حظر الملصقات المتحركة و GIF.", reply_markup=get_stickers_keyboard(bot_data))
 
 
 # === 6. تنفيذ عملية الإذاعة (محسّنة: إرسال متزامن + تنظيف الوجهات الميتة + تقرير مفصل + تثبيت اختياري) ===
@@ -2749,15 +3468,13 @@ async def execute_broadcast(context: ContextTypes.DEFAULT_TYPE, user_id: int, st
 
     await status_msg.edit_text("⏳ جاري الإذاعة مع التثبيت 📌..." if pin else "⏳ جاري الإذاعة...")
 
-    targets = []
-    if bc_type == "all":
-        targets = list(bot_data.get("groups", {}).keys())
-    elif bc_type == "channels":
-        targets = list(bot_data.get("channels", {}).keys())
-    elif bc_type == "users":
-        targets = list(bot_data.get("users", []))
-    elif bc_type.startswith("single_"):
-        targets = [bc_type.replace("single_", "")]
+    # إعادة التحقق من الصلاحية لحظة الإرسال (فحص حي) وتحديد الوجهات المسموحة فقط
+    targets, target_desc = await resolve_broadcast_targets(context, user_id, bc_type, bot_data)
+    if target_desc is None:
+        TEMP_BROADCAST.pop(user_id, None)
+        WAITING_STATES[user_id] = None
+        await safe_edit_text(status_msg, NO_PERMISSION_TEXT, reply_markup=get_back_keyboard())
+        return
 
     sem = asyncio.Semaphore(15)
 
@@ -2828,7 +3545,7 @@ async def execute_broadcast(context: ContextTypes.DEFAULT_TYPE, user_id: int, st
             or str(t)
         )
 
-    report = f"✅ تمت الإذاعة!\n- نجاح: {sent}\n- فشل: {len(failed_ids)}"
+    report = f"✅ تمت الإذاعة!\n- 🎯 الهدف: {target_desc}\n- نجاح: {sent}\n- فشل: {len(failed_ids)}"
 
     if pin:
         pinned_count = sum(1 for _, r, p in results if p == "pinned")
@@ -2843,7 +3560,7 @@ async def execute_broadcast(context: ContextTypes.DEFAULT_TYPE, user_id: int, st
         elif bc_type == "channels":
             label = "قناة لم يعد البوت فيها"
         else:
-            label = "مجموعة لم يعد البوت فيها"
+            label = "مجموعة/قناة لم يعد البوت فيها"
         report += f"\n- 🧹 تمت إزالة {removed_count} ({label}) من القائمة تلقائياً"
 
     if failed_ids and bc_type != "users":
@@ -2867,6 +3584,11 @@ async def execute_broadcast(context: ContextTypes.DEFAULT_TYPE, user_id: int, st
 
 
 # === 7. معالجة الرسائل الخاصة بأدمن البوت ===
+# حالات الانتظار التي لا ترتبط بمجموعة محددة (إذاعة، إضافة مشرف، ربط قناة...)
+UNSCOPED_STATE_PREFIXES = ("bc_msg_", "fs_forward_channel_")
+UNSCOPED_STATES = {"wait_for_btn_format", "add_admin", "ask_buttons", "ask_send_choice"}
+
+
 async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
@@ -2877,18 +3599,45 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
         await send_non_admin_response(update)
         return
 
+    is_main = is_main_admin(user_id)
     state = WAITING_STATES.get(user_id)
     if not state:
-        await update.message.reply_text("يرجى استخدام الأوامر عبر القائمة من /start", reply_markup=get_main_admin_keyboard())
+        await update.message.reply_text("يرجى استخدام الأوامر عبر القائمة من /start", reply_markup=get_main_admin_keyboard(is_main))
         return
 
     bot_data = load_data()
 
+    # ---------- حالات إعدادات المجموعة: إعادة التحقق من الصلاحية على المجموعة المختارة قبل أي تعديل ----------
+    gid = None
+    cfg = None
+    is_scoped_state = not (state.startswith(UNSCOPED_STATE_PREFIXES) or state in UNSCOPED_STATES)
+    if is_scoped_state:
+        gid = CURRENT_GROUP.get(user_id)
+        if not gid or not await can_manage_group(context, user_id, gid):
+            WAITING_STATES[user_id] = None
+            await safe_reply_text(update.message, NO_PERMISSION_TEXT, reply_markup=get_back_keyboard())
+            return
+        cfg = ensure_group_cfg(bot_data, gid)
+
+    def GB(target):
+        """زر رجوع مربوط بالمجموعة المختارة."""
+        return scope_kb(get_back_keyboard(target), gid)
+
     if state.startswith("bc_msg_"):
         bc_type = state.replace("bc_msg_", "")
+        targets, desc = await resolve_broadcast_targets(context, user_id, bc_type, bot_data)
+        if desc is None:
+            WAITING_STATES[user_id] = None
+            await safe_reply_text(update.message, NO_PERMISSION_TEXT, reply_markup=get_back_keyboard())
+            return
+        if not targets:
+            WAITING_STATES[user_id] = None
+            await update.message.reply_text("❌ لا توجد وجهات متاحة لهذه الإذاعة.", reply_markup=get_back_keyboard())
+            return
         TEMP_BROADCAST[user_id] = {
             "type": bc_type,
-            "msg": update.message
+            "msg": update.message,
+            "target_desc": desc
         }
         WAITING_STATES[user_id] = "ask_buttons"
         await update.message.reply_text("🔗 **هل ترغب بإضافة أزرار روابط للمنشور؟**", reply_markup=get_buttons_decision_keyboard())
@@ -2906,22 +3655,25 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
         txt = update.message.text.strip()
         if re.match(r"^\d{2}:\d{2}-\d{2}:\d{2}$", txt):
             start, end = txt.split("-")
-            bot_data["silent_mode"]["start_time"] = start
-            bot_data["silent_mode"]["end_time"] = end
-            bot_data["silent_mode"]["enabled"] = True
+            cfg["silent_mode"]["start_time"] = start
+            cfg["silent_mode"]["end_time"] = end
+            cfg["silent_mode"]["enabled"] = True
             save_data(bot_data)
-            await update.message.reply_text(f"✅ تم ضبط جدول الوضع الصامت من `{start}` إلى `{end}`!", parse_mode='Markdown', reply_markup=get_back_keyboard("manage_silent"))
+            await update.message.reply_text(f"✅ تم ضبط جدول الوضع الصامت من `{start}` إلى `{end}`!", parse_mode='Markdown', reply_markup=GB("manage_silent"))
         else:
-            await update.message.reply_text("❌ صيغة غير صحيحة، اكتبها مثل: `22:00-07:00`", parse_mode='Markdown', reply_markup=get_back_keyboard("manage_silent"))
+            await update.message.reply_text("❌ صيغة غير صحيحة، اكتبها مثل: `22:00-07:00`", parse_mode='Markdown', reply_markup=GB("manage_silent"))
 
     elif state == "set_silent_msg":
         WAITING_STATES[user_id] = None
-        bot_data["silent_mode"]["custom_message"] = update.message.text
+        cfg["silent_mode"]["custom_message"] = update.message.text
         save_data(bot_data)
-        await update.message.reply_text("✅ تم حفظ الوصف الجديد للوضع الصامت!", reply_markup=get_back_keyboard("manage_silent"))
+        await update.message.reply_text("✅ تم حفظ الوصف الجديد للوضع الصامت!", reply_markup=GB("manage_silent"))
 
     elif state == "add_admin":
         WAITING_STATES[user_id] = None
+        if not is_main:
+            await update.message.reply_text("⛔ إضافة المشرفين متاحة للمشرف الرئيسي فقط.", reply_markup=get_back_keyboard())
+            return
         try:
             new_id = int(update.message.text.strip())
             if new_id not in bot_data["admins"]:
@@ -2936,33 +3688,33 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
     elif state == "add_word":
         WAITING_STATES[user_id] = None
         word = update.message.text.strip().lower()
-        if word not in bot_data["words"]:
-            bot_data["words"].append(word)
+        if word not in cfg["words"]:
+            cfg["words"].append(word)
             save_data(bot_data)
-            await update.message.reply_text(f"✅ تم إضافة الكلمة `{word}`!", parse_mode='Markdown', reply_markup=get_back_keyboard("manage_words"))
+            await update.message.reply_text(f"✅ تم إضافة الكلمة `{word}`!", parse_mode='Markdown', reply_markup=GB("manage_words"))
 
     elif state == "add_emoji":
         WAITING_STATES[user_id] = None
         emoji = update.message.text.strip()
-        if emoji not in bot_data["emojis"]:
-            bot_data["emojis"].append(emoji)
+        if emoji not in cfg["emojis"]:
+            cfg["emojis"].append(emoji)
             save_data(bot_data)
-            await update.message.reply_text(f"✅ تم إضافة الإيموجي {emoji}!", reply_markup=get_back_keyboard("manage_emojis"))
+            await update.message.reply_text(f"✅ تم إضافة الإيموجي {emoji}!", reply_markup=GB("manage_emojis"))
 
     elif state == "add_link":
         WAITING_STATES[user_id] = None
         link = update.message.text.strip().lower()
-        if link not in bot_data["banned_links"]:
-            bot_data["banned_links"].append(link)
+        if link not in cfg["banned_links"]:
+            cfg["banned_links"].append(link)
             save_data(bot_data)
-            await update.message.reply_text(f"✅ تم إضافة الرابط `{link}` للقائمة المحظورة!", parse_mode='Markdown', reply_markup=get_back_keyboard("manage_links"))
+            await update.message.reply_text(f"✅ تم إضافة الرابط `{link}` للقائمة المحظورة!", parse_mode='Markdown', reply_markup=GB("manage_links"))
 
     elif state == "rescue_set_keyword":
         WAITING_STATES[user_id] = None
         keyword = update.message.text.strip()
-        bot_data["rescue_mode"]["keyword"] = keyword
+        cfg["rescue_mode"]["keyword"] = keyword
         save_data(bot_data)
-        await update.message.reply_text(f"✅ تم تحديث كلمة النداء إلى: `{keyword}`", parse_mode='Markdown', reply_markup=get_back_keyboard("manage_rescue"))
+        await update.message.reply_text(f"✅ تم تحديث كلمة النداء إلى: `{keyword}`", parse_mode='Markdown', reply_markup=GB("manage_rescue"))
 
     elif state == "rescue_set_threshold":
         WAITING_STATES[user_id] = None
@@ -2970,11 +3722,11 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             threshold = int(update.message.text.strip())
             if threshold < 1:
                 raise ValueError
-            bot_data["rescue_mode"]["threshold"] = threshold
+            cfg["rescue_mode"]["threshold"] = threshold
             save_data(bot_data)
-            await update.message.reply_text(f"✅ تم تحديث عدد النداءات إلى: {threshold}", reply_markup=get_back_keyboard("manage_rescue"))
+            await update.message.reply_text(f"✅ تم تحديث عدد النداءات إلى: {threshold}", reply_markup=GB("manage_rescue"))
         except ValueError:
-            await update.message.reply_text("❌ يرجى إرسال رقم صحيح أكبر من صفر.", reply_markup=get_back_keyboard("manage_rescue"))
+            await update.message.reply_text("❌ يرجى إرسال رقم صحيح أكبر من صفر.", reply_markup=GB("manage_rescue"))
 
     elif state == "rescue_set_duration":
         WAITING_STATES[user_id] = None
@@ -2982,17 +3734,17 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             duration = int(update.message.text.strip())
             if duration < 1:
                 raise ValueError
-            bot_data["rescue_mode"]["duration_minutes"] = duration
+            cfg["rescue_mode"]["duration_minutes"] = duration
             save_data(bot_data)
-            await update.message.reply_text(f"✅ تم تحديث مدة الصمت التلقائي إلى: {duration} دقيقة", reply_markup=get_back_keyboard("manage_rescue"))
+            await update.message.reply_text(f"✅ تم تحديث مدة الصمت التلقائي إلى: {duration} دقيقة", reply_markup=GB("manage_rescue"))
         except ValueError:
-            await update.message.reply_text("❌ يرجى إرسال رقم صحيح أكبر من صفر.", reply_markup=get_back_keyboard("manage_rescue"))
+            await update.message.reply_text("❌ يرجى إرسال رقم صحيح أكبر من صفر.", reply_markup=GB("manage_rescue"))
 
     elif state == "rescue_set_message":
         WAITING_STATES[user_id] = None
-        bot_data["rescue_mode"]["message"] = update.message.text
+        cfg["rescue_mode"]["message"] = update.message.text
         save_data(bot_data)
-        await update.message.reply_text("✅ تم تحديث رسالة النداء!", reply_markup=get_back_keyboard("manage_rescue"))
+        await update.message.reply_text("✅ تم تحديث رسالة النداء!", reply_markup=GB("manage_rescue"))
 
     # ---------- إعدادات نظام المخالفات (جديد) ----------
     elif state == "cfg_strikes_limit":
@@ -3001,11 +3753,11 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             value = int(update.message.text.strip())
             if value < 1:
                 raise ValueError
-            bot_data["settings"]["strikes_limit"] = value
+            cfg["settings"]["strikes_limit"] = value
             save_data(bot_data)
-            await update.message.reply_text(f"✅ تم تحديث عدد المخالفات قبل الكتم إلى: {value}", reply_markup=get_back_keyboard("manage_settings"))
+            await update.message.reply_text(f"✅ تم تحديث عدد المخالفات قبل الكتم إلى: {value}", reply_markup=GB("manage_settings"))
         except ValueError:
-            await update.message.reply_text("❌ يرجى إرسال رقم صحيح أكبر من صفر.", reply_markup=get_back_keyboard("manage_settings"))
+            await update.message.reply_text("❌ يرجى إرسال رقم صحيح أكبر من صفر.", reply_markup=GB("manage_settings"))
 
     elif state == "cfg_strikes_minutes":
         WAITING_STATES[user_id] = None
@@ -3013,11 +3765,11 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             value = int(update.message.text.strip())
             if value < 1:
                 raise ValueError
-            bot_data["settings"]["strikes_minutes"] = value
+            cfg["settings"]["strikes_minutes"] = value
             save_data(bot_data)
-            await update.message.reply_text(f"✅ تم تحديث مدة الكتم التلقائي إلى: {value} دقيقة", reply_markup=get_back_keyboard("manage_settings"))
+            await update.message.reply_text(f"✅ تم تحديث مدة الكتم التلقائي إلى: {value} دقيقة", reply_markup=GB("manage_settings"))
         except ValueError:
-            await update.message.reply_text("❌ يرجى إرسال رقم صحيح أكبر من صفر.", reply_markup=get_back_keyboard("manage_settings"))
+            await update.message.reply_text("❌ يرجى إرسال رقم صحيح أكبر من صفر.", reply_markup=GB("manage_settings"))
 
     # ---------- إضافة أمر مسح جديد (جديد) ----------
     elif state == "add_purge_cmd":
@@ -3030,22 +3782,22 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             await update.message.reply_text(
                 "❌ أمر غير صالح. أرسل كلمة أو عبارة قصيرة (حتى 30 حرفاً) بدون رموز خاصة وبدون رقم، مثل: نظف\n"
                 "أو اضغط رجوع للإلغاء.",
-                reply_markup=get_back_keyboard("manage_purge")
+                reply_markup=GB("manage_purge")
             )
             return
 
         WAITING_STATES[user_id] = None
-        cmds = get_purge_commands(bot_data)
+        cmds = get_purge_commands(cfg)
         if any(normalize_text_spaces(c).lower() == cmd.lower() for c in cmds):
-            await update.message.reply_text("⚠️ هذا الأمر موجود بالفعل.", reply_markup=get_back_keyboard("manage_purge"))
+            await update.message.reply_text("⚠️ هذا الأمر موجود بالفعل.", reply_markup=GB("manage_purge"))
             return
         cmds.append(cmd)
-        bot_data["purge_commands"] = cmds
+        cfg["purge_commands"] = cmds
         save_data(bot_data)
         await safe_reply_text(
             update.message,
             f"✅ تمت إضافة أمر المسح: `{cmd}`\nاستخدمه داخل المجموعة هكذا: `{cmd} 100`",
-            reply_markup=get_back_keyboard("manage_purge")
+            reply_markup=GB("manage_purge")
         )
 
     # ---------- إضافة/تغيير كلمة نداء التاغ (جديد) ----------
@@ -3055,22 +3807,22 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             await update.message.reply_text(
                 "❌ كلمة غير صالحة. أرسل كلمة أو عبارة قصيرة (حتى 20 حرفاً) بدون رموز خاصة أو @ أو /، مثل: نادي\n"
                 "أو اضغط رجوع للإلغاء.",
-                reply_markup=get_back_keyboard("manage_tag_calls")
+                reply_markup=GB("manage_tag_calls")
             )
             return
         WAITING_STATES[user_id] = None
-        calls = get_tag_calls(bot_data)
+        calls = get_tag_calls(cfg)
         if any(normalize_text_spaces(c).lower() == cmd.lower() for c in calls):
-            await update.message.reply_text("⚠️ كلمة النداء هذه موجودة بالفعل.", reply_markup=get_back_keyboard("manage_tag_calls"))
+            await update.message.reply_text("⚠️ كلمة النداء هذه موجودة بالفعل.", reply_markup=GB("manage_tag_calls"))
             return
         calls.append(cmd)
-        bot_data["tag_calls"] = calls
+        cfg["tag_calls"] = calls
         save_data(bot_data)
         invalidate_tag_cfg()
         await safe_reply_text(
             update.message,
             f"✅ تمت إضافة كلمة النداء: `{cmd}`\nاستخدمها داخل المجموعة هكذا: `@{context.bot.username} {cmd}`",
-            reply_markup=get_back_keyboard("manage_tag_calls")
+            reply_markup=GB("manage_tag_calls")
         )
 
     elif state.startswith("edit_tag_call_"):
@@ -3078,32 +3830,32 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             idx = int(state.replace("edit_tag_call_", ""))
         except ValueError:
             idx = -1
-        calls = get_tag_calls(bot_data)
+        calls = get_tag_calls(cfg)
         if not (0 <= idx < len(calls)):
             WAITING_STATES[user_id] = None
-            await update.message.reply_text("⚠️ تعذّر تحديد كلمة النداء المراد تغييرها.", reply_markup=get_back_keyboard("manage_tag_calls"))
+            await update.message.reply_text("⚠️ تعذّر تحديد كلمة النداء المراد تغييرها.", reply_markup=GB("manage_tag_calls"))
             return
         cmd = clean_tag_call(update.message.text or "")
         if not cmd:
             await update.message.reply_text(
                 "❌ كلمة غير صالحة. أرسل كلمة أو عبارة قصيرة (حتى 20 حرفاً) بدون رموز خاصة أو @ أو /.\n"
                 "أو اضغط رجوع للإلغاء.",
-                reply_markup=get_back_keyboard("manage_tag_calls")
+                reply_markup=GB("manage_tag_calls")
             )
             return
         WAITING_STATES[user_id] = None
         if any(i != idx and normalize_text_spaces(c).lower() == cmd.lower() for i, c in enumerate(calls)):
-            await update.message.reply_text("⚠️ كلمة النداء هذه موجودة بالفعل.", reply_markup=get_back_keyboard("manage_tag_calls"))
+            await update.message.reply_text("⚠️ كلمة النداء هذه موجودة بالفعل.", reply_markup=GB("manage_tag_calls"))
             return
         old_name = calls[idx]
         calls[idx] = cmd
-        bot_data["tag_calls"] = calls
+        cfg["tag_calls"] = calls
         save_data(bot_data)
         invalidate_tag_cfg()
         await safe_reply_text(
             update.message,
             f"✅ تم تغيير كلمة النداء من `{old_name}` إلى `{cmd}`",
-            reply_markup=get_back_keyboard("manage_tag_calls")
+            reply_markup=GB("manage_tag_calls")
         )
 
     # ---------- إضافة بوت إنلاين مسموح (جديد) ----------
@@ -3113,21 +3865,27 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
         if not re.match(r"^[a-z0-9_]{3,64}$", uname):
             await update.message.reply_text(
                 "❌ يوزر غير صالح. أرسل يوزر البوت مثل: @gif\nأو اضغط رجوع للإلغاء.",
-                reply_markup=get_back_keyboard("manage_inline_bots")
+                reply_markup=GB("manage_inline_bots")
             )
             return
         WAITING_STATES[user_id] = None
-        allowed = bot_data.setdefault("allowed_inline_bots", [])
+        allowed = cfg.setdefault("allowed_inline_bots", [])
         if uname in allowed:
-            await update.message.reply_text("⚠️ هذا البوت موجود بالفعل في القائمة.", reply_markup=get_back_keyboard("manage_inline_bots"))
+            await update.message.reply_text("⚠️ هذا البوت موجود بالفعل في القائمة.", reply_markup=GB("manage_inline_bots"))
             return
         allowed.append(uname)
         save_data(bot_data)
-        await update.message.reply_text(f"✅ تم السماح لبوت الإنلاين @{uname}.", reply_markup=get_back_keyboard("manage_inline_bots"))
+        await update.message.reply_text(f"✅ تم السماح لبوت الإنلاين @{uname}.", reply_markup=GB("manage_inline_bots"))
 
     # ---------- استقبال رسالة القناة المُعاد توجيهها (الاشتراك الإجباري) ----------
     elif state.startswith("fs_forward_channel_"):
         gid = state.replace("fs_forward_channel_", "")
+
+        # إعادة التحقق من صلاحية المشرف على هذه المجموعة قبل ربط أي قناة بها
+        if not await can_manage_group(context, user_id, gid):
+            WAITING_STATES[user_id] = None
+            await safe_reply_text(update.message, NO_PERMISSION_TEXT, reply_markup=get_back_keyboard("manage_force_sub"))
+            return
 
         # نغلّف الخطوة بالكامل بمعالجة أخطاء شاملة حتى لا يحدث "عدم رد" صامت من البوت
         # مهما كان سبب أي عطل غير متوقع (مشاكل شبكة، صلاحيات، تنسيق النص...الخ).
@@ -3306,13 +4064,10 @@ async def admin_actions_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
 # === 9. فلتر المجموعات ===
 def is_silent_active(bot_data, chat_id):
-    """يتحقق مما إذا كان الوضع الصامت مفعلاً، ويطبَّق فقط على المجموعة المستهدفة المحددة."""
-    s = bot_data.get("silent_mode", {})
+    """يتحقق مما إذا كان الوضع الصامت مفعلاً في هذه المجموعة (الإعداد مستقل لكل مجموعة)."""
+    cfg = ensure_group_cfg(bot_data, chat_id)
+    s = cfg.get("silent_mode", {})
     if not s.get("enabled"):
-        return False
-
-    target = s.get("target_group")
-    if not target or str(target) != str(chat_id):
         return False
 
     now = datetime.now()
@@ -3322,7 +4077,7 @@ def is_silent_active(bot_data, chat_id):
         if now.timestamp() < until_ts:
             return True
         else:
-            bot_data["silent_mode"]["until_timestamp"] = 0
+            cfg["silent_mode"]["until_timestamp"] = 0
             save_data(bot_data)
 
     start_str = s.get("start_time", "22:00")
@@ -3346,9 +4101,10 @@ def is_silent_active(bot_data, chat_id):
 async def register_strike(context, chat_id, user_id):
     """
     نظام المخالفات: يسجّل مخالفة للعضو، وعند بلوغ الحد خلال ساعة يكتمه تلقائياً.
+    الإعدادات (الحد/المدة/التفعيل) مستقلة لكل مجموعة.
     يعيد (تم_الكتم, عدد_المخالفات, الحد, مدة_الكتم) أو (False, 0, 0, 0) إذا كان النظام معطلاً.
     """
-    settings = load_data().get("settings", {})
+    settings = ensure_group_cfg(load_data(), chat_id).get("settings", {})
     if not settings.get("strikes_enabled"):
         return False, 0, 0, 0
 
@@ -3405,13 +4161,13 @@ async def delete_and_warn(msg, context, chat_id, first_name, reason, user_id=Non
 
 
 async def trigger_rescue_silent(context, chat_id, bot_data, rescue):
-    """تفعيل الوضع الصامت تلقائياً بعد اكتمال نداء الاستغاثة."""
+    """تفعيل الوضع الصامت تلقائياً بعد اكتمال نداء الاستغاثة (في هذه المجموعة وحدها)."""
+    cfg = ensure_group_cfg(bot_data, chat_id)
     duration = rescue.get("duration_minutes", 30)
     until_ts = int((datetime.now() + timedelta(minutes=duration)).timestamp())
 
-    bot_data["silent_mode"]["until_timestamp"] = until_ts
-    bot_data["silent_mode"]["enabled"] = True
-    bot_data["silent_mode"]["target_group"] = str(chat_id)
+    cfg["silent_mode"]["until_timestamp"] = until_ts
+    cfg["silent_mode"]["enabled"] = True
     save_data(bot_data)
 
     RESCUE_TRACK[chat_id] = {"count": 0, "callers": []}
@@ -3430,9 +4186,8 @@ async def trigger_rescue_silent(context, chat_id, bot_data, rescue):
 
 
 async def handle_rescue_keyword(update, context, chat_id, bot_data, text):
-    rescue = bot_data.get("rescue_mode", {})
-    target = rescue.get("target_group")
-    if not rescue.get("enabled") or not target or str(target) != str(chat_id):
+    rescue = ensure_group_cfg(bot_data, chat_id).get("rescue_mode", {})
+    if not rescue.get("enabled"):
         return False
 
     keyword = (rescue.get("keyword") or "").strip()
@@ -3540,18 +4295,19 @@ async def handle_whisper_block(update: Update, context: ContextTypes.DEFAULT_TYP
     الهمسات تُرسَل عبر بوتات الإنلاين الخارجية، وتظهر في المجموعة كرسالة «via @bot» (الحقل via_bot).
     عند تفعيل المنع تُحذف الرسالة فوراً حتى لو كان مرسلها مشرفاً في البوت والمجموعة،
     ثم تُرسل ملاحظة صارمة مختصرة تُحذف تلقائياً بعد ثوانٍ.
+    الإعداد وقائمة البوتات المسموحة مستقلان لكل مجموعة.
     يعيد True إذا حُذفت الرسالة.
     """
     via_bot = getattr(msg, "via_bot", None)
     if not via_bot:
         return False
 
-    data = load_data()
-    if not data.get("settings", {}).get("block_whispers", True):
+    cfg = ensure_group_cfg(load_data(), chat_id)
+    if not cfg.get("settings", {}).get("block_whispers", True):
         return False
 
     via_username = (getattr(via_bot, "username", None) or "").lower()
-    if via_username and via_username in data.get("allowed_inline_bots", []):
+    if via_username and via_username in cfg.get("allowed_inline_bots", []):
         return False
 
     try:
@@ -3678,10 +4434,12 @@ async def group_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
     register_group(chat_id, update.effective_chat.title or "مجموعة")
 
     bot_data = load_data()
+    # إعدادات هذه المجموعة وحدها (مستقلة تماماً عن بقية المجموعات)
+    cfg = ensure_group_cfg(bot_data, chat_id)
 
     # حذف رسائل الانضمام والمغادرة (إن كانت الميزة مفعلة)
     if msg.new_chat_members or msg.left_chat_member:
-        if bot_data.get("settings", {}).get("clean_service"):
+        if cfg.get("settings", {}).get("clean_service"):
             try:
                 await msg.delete()
             except Exception:
@@ -3690,7 +4448,7 @@ async def group_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # أوامر مسح الرسائل: «مسح 100» / «بوت امسح 100» ... (مشرف بوت + مشرف مجموعة معاً)
     if msg.text and user_id:
-        purge_count = match_purge_command(msg.text, get_purge_commands(bot_data))
+        purge_count = match_purge_command(msg.text, get_purge_commands(cfg))
         if purge_count is not None:
             if user_id in bot_data.get("admins", []) and await is_real_group_admin(context, chat_id, user_id):
                 await handle_purge_command(update, context, msg, chat_id, purge_count)
@@ -3700,12 +4458,12 @@ async def group_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_id:
         user_is_admin = await is_group_admin(context, chat_id, user_id)
 
-    # فحص الوضع الصامت (يُطبَّق فقط على المجموعة المستهدفة المحددة)
+    # فحص الوضع الصامت (مستقل لكل مجموعة)
     if is_silent_active(bot_data, chat_id):
         if user_id and not user_is_admin:
             try:
                 await msg.delete()
-                custom_msg = bot_data["silent_mode"].get("custom_message", "🔇 الوضع الصامت مفعل حالياً!")
+                custom_msg = cfg["silent_mode"].get("custom_message", "🔇 الوضع الصامت مفعل حالياً!")
                 first_name = update.effective_user.first_name if update.effective_user else "العضو"
                 warn = await context.bot.send_message(chat_id=chat_id, text=f"عذراً يا {first_name}:\n{custom_msg}")
                 await asyncio.sleep(5)
@@ -3727,7 +4485,7 @@ async def group_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     # حذف الملصقات المتحركة/فيديو الستيكر/ملصقات بريميوم من أصحاب الحسابات المميزة
-    if msg.sticker and bot_data.get("settings", {}).get("block_premium_stickers", True):
+    if msg.sticker and cfg.get("settings", {}).get("block_premium_stickers", True):
         if is_premium_animated_sticker(msg, update.effective_user):
             await delete_and_warn(msg, context, chat_id, first_name, "ملصق متحرك من حساب مميز", user_id)
             return
@@ -3735,14 +4493,14 @@ async def group_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # فحص الملصقات (ستيكرز) والصور المتحركة GIF
     if msg.sticker:
         is_animated_or_video = bool(msg.sticker.is_animated or msg.sticker.is_video)
-        if bot_data.get("block_animated_stickers") and is_animated_or_video:
+        if cfg.get("block_animated_stickers") and is_animated_or_video:
             await delete_and_warn(msg, context, chat_id, first_name, "ملصق متحرك", user_id)
             return
-        if bot_data.get("block_stickers"):
+        if cfg.get("block_stickers"):
             await delete_and_warn(msg, context, chat_id, first_name, "ملصقات (ستيكرز)", user_id)
             return
 
-    if msg.animation and bot_data.get("block_animated_stickers"):
+    if msg.animation and cfg.get("block_animated_stickers"):
         await delete_and_warn(msg, context, chat_id, first_name, "صورة متحركة GIF", user_id)
         return
 
@@ -3758,10 +4516,10 @@ async def group_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     text_lower = text.lower()
 
-    forbidden_emojis = bot_data.get("emojis", [])
-    forbidden_words = bot_data.get("words", [])
-    forbidden_links = bot_data.get("banned_links", [])
-    block_all_links = bot_data.get("block_all_links", False)
+    forbidden_emojis = cfg.get("emojis", [])
+    forbidden_words = cfg.get("words", [])
+    forbidden_links = cfg.get("banned_links", [])
+    block_all_links = cfg.get("block_all_links", False)
 
     is_violating = False
     reason = ""
@@ -3820,6 +4578,9 @@ async def main():
         print("خطأ: لم يتم ضبط BOT_TOKEN!")
         return
 
+    # ترحيل آمن لإعدادات المجموعات (نسخة احتياطية تلقائية ثم حفظ البيانات المُرحَّلة)
+    migrate_on_startup()
+
     await start_web_server()
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
@@ -3849,6 +4610,11 @@ async def main():
     )
 
     app.add_error_handler(global_error_handler)
+
+    if mtproto_configured():
+        print("MTProto (Telethon) مُعدّ: «تاغ الكل» سيزامن أعضاء المجموعة كاملة.")
+    else:
+        print("MTProto غير مُعدّ: «تاغ الكل» سيعتمد على سجل الأعضاء الذي يرصده البوت.")
 
     print("البوت يعمل بنجاح...")
     await app.initialize()
