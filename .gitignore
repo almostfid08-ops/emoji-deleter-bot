@@ -1,0 +1,12 @@
+.env
+__pycache__/
+*.pyc
+*.pyo
+bot_data.json
+bot_data.before_group_settings.json
+member_activity.json
+moderation_data.json
+moderation_data.json.corrupt.*
+*.tmp
+.venv/
+venv/
