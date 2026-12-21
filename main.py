@@ -22,6 +22,16 @@ from telegram.ext import (
     filters
 )
 
+# تحميل متغيرات البيئة من ملف .env إن وُجد (اختياري لكنه موصى به)
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
+
+# وحدة الكلمات المحظورة الجديدة (كشف ذكي + ثلاث فئات + عقوبات متدرجة + لوحة إدارة)
+import moderation
+
 # (اختياري) مكتبة Telethon: تُستخدم فقط لميزة «تاغ الكل» لجلب قائمة أعضاء المجموعة كاملة عبر MTProto.
 # إن لم تكن مثبّتة أو لم تُضبط المتغيرات أدناه يعمل البوت كالمعتاد بالاعتماد على سجل الأعضاء.
 try:
@@ -904,7 +914,7 @@ SCOPED_PREFIXES = (
     "manage_tag_calls", "tcall_",
     "manage_silent", "toggle_silent", "silent_durations", "dur_", "set_silent_schedule", "edit_silent_msg",
     "manage_rescue", "rescue_",
-    "manage_words", "add_word", "clear_words",
+    "add_word", "clear_words",
     "manage_emojis", "add_emoji", "clear_emojis",
     "manage_links", "toggle_block_all_links", "add_link", "clear_links",
     "manage_stickers", "toggle_block_stickers", "toggle_block_animated",
@@ -912,7 +922,7 @@ SCOPED_PREFIXES = (
 
 # الإجراءات التي تُفتح من القائمة الرئيسية: تبدأ بسؤال المشرف عن المجموعة المراد ضبطها
 SCOPE_ENTRY_ACTIONS = {
-    "manage_settings", "manage_silent", "manage_rescue", "manage_words", "manage_emojis",
+    "manage_settings", "manage_silent", "manage_rescue", "manage_emojis",
     "manage_links", "manage_stickers", "manage_purge", "manage_tag_calls",
 }
 
@@ -1407,6 +1417,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_bot_admin(user_id):
         WAITING_STATES[user_id] = None
         CURRENT_GROUP.pop(user_id, None)
+        moderation.clear_pending(user_id)
         await update.message.reply_text(
             "أهلاً بك يا أدمن في لوحة التحكم الإدارية! 🛠️\nاختر من الأزرار أدناه للتحكم بالبوت:",
             reply_markup=get_main_admin_keyboard(is_main_admin(user_id))
@@ -3074,6 +3085,16 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # أي ضغطة زر تُلغي أي انتظار نص سابق (الأزرار التي تحتاج نصاً تعيد ضبط الحالة بنفسها بعد ذلك)
     WAITING_STATES[user_id] = None
+    moderation.clear_pending(user_id)
+
+    # ⛔ زر «الكلمات المحظورة» القديم → لوحة الكلمات المحظورة الجديدة (مركز الإدارة الكامل)
+    if action == "manage_words":
+        await moderation.open_dashboard(query.message)
+        return
+    # أزرار قديمة متبقية من رسائل سابقة: توجيهها إلى اللوحة الجديدة بدل النظام القديم
+    if action in ("add_word", "clear_words"):
+        await moderation.open_dashboard(query.message)
+        return
 
     bot_data = load_data()
     is_main = is_main_admin(user_id)
@@ -3597,6 +3618,10 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
 
     if not is_bot_admin(user_id):
         await send_non_admin_response(update)
+        return
+
+    # إدخال نصي خاص بلوحة الكلمات المحظورة الجديدة (إضافة/تعديل/بحث/إعدادات)
+    if await moderation.handle_private_input(update, context):
         return
 
     is_main = is_main_admin(user_id)
@@ -4476,6 +4501,21 @@ async def group_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_is_admin:
         return
 
+    # ⛔ الكلمات المحظورة (النظام الجديد): يُفحص قبل الاشتراك الإجباري وبقية الفلاتر.
+    # إن كانت الرسالة مخالفة (A: حظر فوري / B,C: حذف + إنذار + كتم متدرج) تُعالَج وتُستهلك هنا.
+    if user_id and not msg.new_chat_members and not msg.left_chat_member:
+        try:
+            handled_by_moderation = await moderation.enforce_message(
+                update, context, chat_id, user_id,
+                update.effective_user.first_name if update.effective_user else "العضو",
+                cfg
+            )
+        except Exception:
+            logging.exception("خطأ في نظام الكلمات المحظورة")
+            handled_by_moderation = False
+        if handled_by_moderation:
+            return
+
     first_name = update.effective_user.first_name if update.effective_user else "المستخدم"
 
     # فحص الاشتراك الإجباري الخاص بهذه المجموعة تحديداً (إن وُجد ومفعّل)
@@ -4517,7 +4557,8 @@ async def group_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text_lower = text.lower()
 
     forbidden_emojis = cfg.get("emojis", [])
-    forbidden_words = cfg.get("words", [])
+    # ملاحظة: قائمة cfg["words"] القديمة لم تعد تُفحص هنا؛ أصبحت ضمن نظام الكلمات المحظورة
+    # الجديد (moderation.py + moderation_data.json) وتُفحص قبل هذا الفلتر مع عقوبات متدرجة.
     forbidden_links = cfg.get("banned_links", [])
     block_all_links = cfg.get("block_all_links", False)
 
@@ -4529,13 +4570,6 @@ async def group_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
             is_violating = True
             reason = "إيموجي ممنوع"
             break
-
-    if not is_violating:
-        for word in forbidden_words:
-            if word in text_lower:
-                is_violating = True
-                reason = "كلمة محظورة"
-                break
 
     url_regex = re.compile(r'(https?://\S+|t\.me/\S+|www\.\S+)', re.IGNORECASE)
     has_link = bool(url_regex.search(text))
@@ -4581,6 +4615,15 @@ async def main():
     # ترحيل آمن لإعدادات المجموعات (نسخة احتياطية تلقائية ثم حفظ البيانات المُرحَّلة)
     migrate_on_startup()
 
+    # تهيئة نظام الكلمات المحظورة (قاعدة مستقلة moderation_data.json + استيراد القوائم الأولية)
+    try:
+        moderation.configure(load_data, save_data)
+        legacy_report = moderation.migrate_legacy_words(load_data(), save_data)
+        if legacy_report.get("migrated"):
+            logging.info("تم ترحيل %s كلمة محظورة قديمة إلى التصنيف B", len(legacy_report.get("added", [])))
+    except Exception:
+        logging.exception("تعذّر تهيئة نظام الكلمات المحظورة")
+
     await start_web_server()
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
@@ -4589,6 +4632,8 @@ async def main():
 
     # أزرار التاغ الجماعي (يجب تسجيلها قبل المعالج العام للأزرار)
     app.add_handler(CallbackQueryHandler(tag_callback, pattern=r"^tag_"))
+    # أزرار لوحة الكلمات المحظورة الجديدة (fw_) تُسجَّل قبل المعالج العام للأزرار
+    app.add_handler(CallbackQueryHandler(moderation.moderation_callback, pattern=r"^fw_"))
     app.add_handler(CallbackQueryHandler(button_click))
 
     # تتبع إضافة/إخراج/ترقية البوت داخل المجموعات والقنوات (ميزة جديدة)
@@ -4632,5 +4677,3 @@ async def main():
     await asyncio.Event().wait()
 
 
-if __name__ == '__main__':
-    asyncio.run(main())
