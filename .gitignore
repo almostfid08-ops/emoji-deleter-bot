@@ -7,6 +7,8 @@ bot_data.before_group_settings.json
 member_activity.json
 moderation_data.json
 moderation_data.json.corrupt.*
+content_guard_data.json
+content_guard_data.json.corrupt.*
 *.tmp
 .venv/
 venv/

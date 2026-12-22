@@ -31,6 +31,8 @@ except Exception:
 
 # وحدة الكلمات المحظورة الجديدة (كشف ذكي + ثلاث فئات + عقوبات متدرجة + لوحة إدارة)
 import moderation
+# وحدة مستقلة لحماية المجموعة من المحتوى الإباحي والعنيف (صور/فيديو/ملصقات/روابط)
+import content_guard
 
 # (اختياري) مكتبة Telethon: تُستخدم فقط لميزة «تاغ الكل» لجلب قائمة أعضاء المجموعة كاملة عبر MTProto.
 # إن لم تكن مثبّتة أو لم تُضبط المتغيرات أدناه يعمل البوت كالمعتاد بالاعتماد على سجل الأعضاء.
@@ -989,7 +991,8 @@ def get_main_admin_keyboard(is_main=True):
         [InlineKeyboardButton("⛔ الكلمات المحظورة", callback_data="manage_words"),
          InlineKeyboardButton("😀 الإيموجيات المحظورة", callback_data="manage_emojis")],
         [InlineKeyboardButton("🔗 الروابط المحظورة", callback_data="manage_links"),
-         InlineKeyboardButton("🎭 الملصقات المتحركة", callback_data="manage_stickers")]
+         InlineKeyboardButton("🎭 الملصقات المتحركة", callback_data="manage_stickers")],
+        [InlineKeyboardButton("🔞 حماية المجموعة من المحتوى الإباحي والعنيف", callback_data="cg_menu")]
     ]
     return InlineKeyboardMarkup(keyboard)
 
@@ -3620,6 +3623,10 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
         await send_non_admin_response(update)
         return
 
+    # إدخال نصي خاص بلوحة حماية المحتوى الإباحي/العنيف (استثناءات/حدود/عتبات)
+    if await content_guard.handle_private_input(update, context):
+        return
+
     # إدخال نصي خاص بلوحة الكلمات المحظورة الجديدة (إضافة/تعديل/بحث/إعدادات)
     if await moderation.handle_private_input(update, context):
         return
@@ -4516,6 +4523,21 @@ async def group_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if handled_by_moderation:
             return
 
+    # 🛡️ حماية المحتوى الإباحي/العنيف (وحدة مستقلة): صور/فيديو/ملصقات/إطارات/روابط.
+    # تُفحص قبل الاشتراك الإجباري وبقية الفلاتر حتى لا تتجاوز رسالة وسائط غير مرغوبة.
+    if user_id:
+        try:
+            handled_by_guard = await content_guard.inspect_message(
+                update, context, chat_id, user_id,
+                update.effective_user.first_name if update.effective_user else "العضو",
+                cfg,
+            )
+        except Exception:
+            logging.exception("خطأ في وحدة حماية المحتوى الإباحي/العنيف")
+            handled_by_guard = False
+        if handled_by_guard:
+            return
+
     first_name = update.effective_user.first_name if update.effective_user else "المستخدم"
 
     # فحص الاشتراك الإجباري الخاص بهذه المجموعة تحديداً (إن وُجد ومفعّل)
@@ -4624,6 +4646,13 @@ async def main():
     except Exception:
         logging.exception("تعذّر تهيئة نظام الكلمات المحظورة")
 
+    # تهيئة نظام حماية المحتوى الإباحي/العنيف (قاعدة مستقلة content_guard_data.json)
+    try:
+        content_guard.configure(load_data)
+        logging.info("تم تهيئة حماية المحتوى الإباحي/العنيف (مزوّد التحليل: %s)", content_guard.cgc.provider_status()["label"])
+    except Exception:
+        logging.exception("تعذّر تهيئة نظام حماية المحتوى الإباحي/العنيف")
+
     await start_web_server()
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
@@ -4634,6 +4663,8 @@ async def main():
     app.add_handler(CallbackQueryHandler(tag_callback, pattern=r"^tag_"))
     # أزرار لوحة الكلمات المحظورة الجديدة (fw_) تُسجَّل قبل المعالج العام للأزرار
     app.add_handler(CallbackQueryHandler(moderation.moderation_callback, pattern=r"^fw_"))
+    # أزرار لوحة حماية المحتوى الإباحي/العنيف (cg_) تُسجَّل قبل المعالج العام للأزرار
+    app.add_handler(CallbackQueryHandler(content_guard.callback, pattern=r"^cg_"))
     app.add_handler(CallbackQueryHandler(button_click))
 
     # تتبع إضافة/إخراج/ترقية البوت داخل المجموعات والقنوات (ميزة جديدة)
@@ -4680,5 +4711,7 @@ async def main():
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit):
         pass
+
+
