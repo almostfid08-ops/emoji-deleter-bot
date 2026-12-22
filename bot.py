@@ -5823,6 +5823,11 @@ async def main():
     BACKGROUND_TASKS.add(flush_task)
     flush_task.add_done_callback(BACKGROUND_TASKS.discard)
 
+    # إشعار المجموعات تلقائياً بعد انتهاء مدة الكتم المسجلة في قاعدة الكلمات.
+    expiry_task = asyncio.create_task(moderation.expiry_notice_loop(app.bot))
+    BACKGROUND_TASKS.add(expiry_task)
+    expiry_task.add_done_callback(BACKGROUND_TASKS.discard)
+
     await app.updater.start_polling(
         drop_pending_updates=True,
         allowed_updates=["message", "callback_query", "my_chat_member", "chat_member"]

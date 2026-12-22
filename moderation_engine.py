@@ -660,12 +660,14 @@ def compile_term_pattern(term: str):
     prefix = ""
     suffix = ""
     if script == "ar":
-        # Conservative Arabic matching: do not append optional suffixes.
-        # Short roots such as "زب" must not match legitimate words like
-        # "زبون" or "زبائن"; "نحبك" must not match the shorter "نحب".
-        # Add legitimate inflections explicitly as variants when needed.
-        prefix = _AR_PREFIX
+        # Strict Arabic token matching: a banned entry is matched as a complete
+        # token/phrase only. Do not infer Arabic clitics (ل/و/ب/ال) or suffixes,
+        # and do not absorb repeated trailing letters. This avoids false positives
+        # such as "خرا" inside the dialect word "لخراا" (الأخيرة), or "زب" in
+        # "زبون/زبائن". Add explicit variants only when moderators intend them.
+        prefix = ""
         suffix = ""
+        body = r" ?".join(re.escape(ch) for ch in key)
     elif script == "latin" and len(key) >= 4:
         suffix = _LAT_SUFFIX
 
@@ -1284,6 +1286,7 @@ class ModerationStore:
                     mute_until = now_ts + minutes * 60
                     g["active"] = 0
                     g["last_mute_until"] = mute_until
+                    g.pop("expiry_notice_sent_at", None)
                     g["last_mute_minutes"] = minutes
                     g["last_mute_at"] = now_ts
                     g["mutes"] = int(g.get("mutes", 0)) + 1
@@ -1302,6 +1305,55 @@ class ModerationStore:
                 "muted": muted, "limit": limit, "minutes": minutes,
                 "mute_until": mute_until, "notify_mode": settings.get("notify_mode", "all"),
             }
+
+    def expired_mutes_pending_notice(self, now_ts=None):
+        """Return timed mutes whose Telegram expiry passed and notice is not sent."""
+        now_ts = now_ts if now_ts is not None else _now_ts()
+        with self._lock:
+            db = self.load()
+            pending = []
+            for rec in db.get("violations", {}).values():
+                chat_id = rec.get("chat_id")
+                user_id = rec.get("user_id")
+                if chat_id is None or user_id is None:
+                    continue
+                for group_key in ("b", "c"):
+                    g = rec.get(group_key, {})
+                    until_ts = float(g.get("last_mute_until", 0) or 0)
+                    if until_ts and until_ts <= now_ts and not g.get("expiry_notice_sent_at"):
+                        pending.append({"chat_id": int(chat_id), "user_id": int(user_id),
+                                        "until_ts": until_ts, "group": group_key})
+            return pending
+
+    def mark_mute_expiry_notice_sent(self, chat_id, user_id, group_key, now_ts=None):
+        now_ts = now_ts if now_ts is not None else _now_ts()
+        with self._lock:
+            db = self.load()
+            rec = db.get("violations", {}).get(f"{chat_id}:{user_id}")
+            if not rec:
+                return False
+            g = rec.get(group_key, {})
+            if not g or float(g.get("last_mute_until", 0) or 0) > now_ts:
+                return False
+            g["expiry_notice_sent_at"] = now_ts
+            self.save(db)
+            return True
+
+    def mark_manual_lift(self, chat_id, user_id, action, now_ts=None):
+        now_ts = now_ts if now_ts is not None else _now_ts()
+        with self._lock:
+            db = self.load()
+            rec = db.get("violations", {}).get(f"{chat_id}:{user_id}")
+            if rec:
+                rec["manual_lift_at"] = now_ts
+                rec["manual_lift_action"] = action
+                for group_key in ("b", "c"):
+                    g = rec.get(group_key, {})
+                    if g:
+                        g["last_mute_until"] = 0
+                        g["expiry_notice_sent_at"] = now_ts
+                self.save(db)
+            return True
 
     # ---------- السجلات والإحصائيات ----------
     def add_log(self, log):

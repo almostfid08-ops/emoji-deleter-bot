@@ -584,6 +584,84 @@ async def _notify_admins(context, text, keyboard=None):
             pass
 
 
+def _lift_action_keyboard(log):
+    action = log.get("action")
+    if action not in ("ban", "mute"):
+        return None
+    label = "♻️ إلغاء الحظر" if action == "ban" else "♻️ رفع الكتم"
+    payload = f"fw_lift_{action}_{int(log['chat_id'])}_{int(log['user_id'])}"
+    if len(payload.encode("utf-8")) > 64:
+        return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=payload)]])
+
+
+async def _announce_release(context, chat_id, user_id, action, name=None):
+    label = "حظرك" if action == "ban" else "الكتم عنك"
+    text = (f"✅ تم إلغاء {label} عن {_mention(user_id, name or 'العضو')}.\n"
+            "يرجى الالتزام بقوانين المجموعة وعدم تكرار المخالفة.")
+    await context.bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
+
+
+async def _group_admin_check(context, chat_id, user_id):
+    try:
+        member = await context.bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+        return getattr(member, "status", None) in ("administrator", "creator", "owner")
+    except Exception:
+        return False
+
+
+async def _lift_punishment_callback(query, context, action, chat_id, target_id):
+    actor_id = query.from_user.id
+    if not _is_admin(actor_id):
+        await query.answer("هذه العملية لمشرفي البوت المصرّح لهم فقط.", show_alert=True)
+        return
+    if not await _group_admin_check(context, chat_id, actor_id):
+        await query.answer("يجب أن تكون مشرفاً في هذه المجموعة أيضاً.", show_alert=True)
+        return
+    try:
+        if action == "ban":
+            await context.bot.unban_chat_member(chat_id=chat_id, user_id=target_id, only_if_banned=True)
+        elif action == "mute":
+            await context.bot.restrict_chat_member(
+                chat_id=chat_id, user_id=target_id,
+                permissions=ChatPermissions(can_send_messages=True),
+            )
+        else:
+            await query.answer("إجراء غير معروف.", show_alert=True)
+            return
+        get_store().mark_manual_lift(chat_id, target_id, action)
+        try:
+            await _announce_release(context, chat_id, target_id, action)
+        except Exception:
+            logging.exception("تم رفع العقوبة لكن تعذر إرسال إشعار المجموعة")
+        await query.answer("تم رفع العقوبة.", show_alert=True)
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+    except Exception as exc:
+        logging.exception("تعذّر رفع العقوبة يدوياً")
+        await query.answer("تعذّر رفع العقوبة. تحقق من صلاحيات البوت في المجموعة.", show_alert=True)
+
+
+async def expiry_notice_loop(bot):
+    """Notify groups once after Telegram's timed mute has expired."""
+    while True:
+        try:
+            store = get_store()
+            for item in store.expired_mutes_pending_notice():
+                try:
+                    await _announce_release(bot, item["chat_id"], item["user_id"], "mute")
+                    store.mark_mute_expiry_notice_sent(item["chat_id"], item["user_id"], item["group"])
+                except Exception:
+                    logging.exception("تعذّر إرسال إشعار انتهاء الكتم للمجموعة %s", item["chat_id"])
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logging.exception("خطأ في مهمة إشعارات انتهاء الكتم")
+        await asyncio.sleep(20)
+
+
 def _build_alert_html(log, category, *, delete_ok, punish_label, punish_ok, ban_attempted=False):
     username = f"@{_h(log['username'])}" if log.get("username") else "لا يوجد"
     if category == eng.CATEGORY_A:
@@ -791,7 +869,7 @@ async def enforce_message(update: Update, context: ContextTypes.DEFAULT_TYPE, ch
             log, eng.CATEGORY_A, delete_ok=delete_ok,
             punish_label="حظر دائم", punish_ok=ban_ok, ban_attempted=True
         )
-        await _notify_admins(context, alert)
+        await _notify_admins(context, alert, _lift_action_keyboard(log) if ban_ok else None)
         return True
 
     # ================= B/C) حذف + إنذار + عقوبة متدرجة =================
@@ -852,7 +930,7 @@ async def enforce_message(update: Update, context: ContextTypes.DEFAULT_TYPE, ch
             log, category, delete_ok=delete_ok,
             punish_label=action_label, punish_ok=muted, ban_attempted=False
         )
-        await _notify_admins(context, alert)
+        await _notify_admins(context, alert, _lift_action_keyboard(log) if muted else None)
     return True
 
 
@@ -1033,12 +1111,19 @@ async def moderation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         await query.answer("⛔ هذه اللوحة مخصصة لمشرفي البوت المصرّح لهم فقط.", show_alert=True)
         return
 
-    await query.answer()
     clear_pending(user_id)
     store = get_store()
     action = (query.data or "")[3:]  # إزالة fw_
     msg = query.message
 
+    lift_match = re.fullmatch(r"lift_(ban|mute)_(-?\d+)_(\d+)", action)
+    if lift_match:
+        await _lift_punishment_callback(
+            query, context, lift_match.group(1), int(lift_match.group(2)), int(lift_match.group(3))
+        )
+        return
+
+    await query.answer()
     try:
         if action == "menu":
             await _safe_edit(msg, _dashboard_text(store), _dashboard_kb())
@@ -1327,4 +1412,5 @@ async def moderation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
 __all__ = [
     "configure", "get_store", "clear_pending", "has_pending", "migrate_legacy_words",
     "open_dashboard", "enforce_message", "handle_private_input", "moderation_callback",
+    "expiry_notice_loop",
 ]
