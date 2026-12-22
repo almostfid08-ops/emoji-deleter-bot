@@ -3776,6 +3776,23 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         gid_ctx = m.group(1)
         action = m.group(2)
 
+    # أزرار لوحة حماية المحتوى تُنشأ داخل الوحدة دون بادئة المجموعة أحياناً.
+    # نعيد ربطها بالمجموعة التي اختارها المشرف عند فتح اللوحة، بدلاً من تمريرها
+    # إلى المعالج العام الذي لا يعرف سياق المجموعة.
+    if action.startswith("cg_") and gid_ctx is None and action != "cg_menu":
+        selected_gid = CURRENT_GROUP.get(user_id)
+        if selected_gid:
+            if not await can_manage_group(context, user_id, selected_gid):
+                CURRENT_GROUP.pop(user_id, None)
+                await safe_edit_text(query.message, NO_PERMISSION_TEXT, reply_markup=get_back_keyboard())
+                return
+            if not has_bot_permission(user_id, "manage_content_guard"):
+                await safe_edit_text(query.message, "⛔ لا تملك صلاحية إدارة حماية المحتوى.", reply_markup=get_back_keyboard())
+                return
+            query.data = f"G{selected_gid}|{action}"
+            await content_guard.callback(update, context)
+            return
+
     # أي ضغطة زر تُلغي أي انتظار نص سابق (الأزرار التي تحتاج نصاً تعيد ضبط الحالة بنفسها بعد ذلك)
     WAITING_STATES[user_id] = None
     moderation.clear_pending(user_id)
