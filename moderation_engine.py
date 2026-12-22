@@ -660,8 +660,12 @@ def compile_term_pattern(term: str):
     prefix = ""
     suffix = ""
     if script == "ar":
+        # Conservative Arabic matching: do not append optional suffixes.
+        # Short roots such as "زب" must not match legitimate words like
+        # "زبون" or "زبائن"; "نحبك" must not match the shorter "نحب".
+        # Add legitimate inflections explicitly as variants when needed.
         prefix = _AR_PREFIX
-        suffix = _AR_SUFFIX
+        suffix = ""
     elif script == "latin" and len(key) >= 4:
         suffix = _LAT_SUFFIX
 

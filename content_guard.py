@@ -1486,7 +1486,7 @@ async def _callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Read both unscoped cg_<action> and group-scoped G<chat_id>|cg_<action>
     # directly. Do not depend on mutating Telegram's CallbackQuery.data property.
     raw_data = query.data or ""
-    action_match = re.match(r"^(?:G(-?\d+)\|)?cg_(.*)$", raw_data, re.DOTALL)
+    action_match = re.match(r"^(?:G(-?\\d+)\\|)?cg_(.*)$", raw_data, re.DOTALL)
     if not action_match:
         return
     action = action_match.group(2)
