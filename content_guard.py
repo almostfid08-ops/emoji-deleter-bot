@@ -22,6 +22,7 @@ import re
 import shutil
 import tempfile
 import time
+from contextlib import nullcontext
 from datetime import datetime
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -77,10 +78,16 @@ _ACTION_LABELS = {
 }
 
 
-def configure(load_bot_data, store=None):
+def configure(load_bot_data, store=None, authorize=None, is_admin_check=None, has_permission=None):
     """يُستدعى مرة واحدة من bot.py بعد تعريف load_data."""
     global _STORE, _SEMAPHORE
     _RUNTIME["load_bot_data"] = load_bot_data
+    if authorize is not None:
+        _RUNTIME["authorize"] = authorize
+    if is_admin_check is not None:
+        _RUNTIME["is_admin"] = is_admin_check
+    if has_permission is not None:
+        _RUNTIME["has_permission"] = has_permission
     _STORE = store or eng.ContentGuardStore()
     _STORE.load()
     _SEMAPHORE = asyncio.Semaphore(_max_concurrency())
@@ -127,9 +134,39 @@ def _load_bot_data():
 
 def _is_admin(user_id):
     try:
+        hook = _RUNTIME.get("is_admin")
+        if hook is not None:
+            return bool(hook(user_id))
+    except Exception:
+        pass
+    try:
         return int(user_id) in [int(x) for x in _load_bot_data().get("admins", [])]
     except Exception:
         return False
+
+
+def _has_permission(user_id, permission):
+    try:
+        hook = _RUNTIME.get("has_permission")
+        if hook is not None:
+            return bool(hook(user_id, permission))
+    except Exception:
+        pass
+    return _is_admin(user_id)
+
+
+async def _authorize_group(user_id, gid, context=None):
+    """هل يحق للمستخدم إدارة إعدادات هذه المجموعة (RBAC + مشرف تيليجرام فعلي)؟"""
+    try:
+        hook = _RUNTIME.get("authorize")
+        if hook is not None:
+            try:
+                return bool(await hook(user_id, gid, context))
+            except TypeError:
+                return bool(await hook(user_id, gid))
+    except Exception:
+        return False
+    return _is_admin(user_id)
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +204,33 @@ async def _delete_after(message, delay):
         pass
 
 
+def _scope_markup(reply_markup):
+    """إذا كانت اللوحة مفتوحة لمجموعة محددة، تُلحق معرّف المجموعة بكل أزرار cg_."""
+    if reply_markup is None:
+        return None
+    try:
+        store = get_store()
+        gid = store.current_chat()
+        rows = getattr(reply_markup, "inline_keyboard", None)
+        if not gid or not rows:
+            return reply_markup
+        new_rows = []
+        for row in rows:
+            new_row = []
+            for b in row:
+                cb = getattr(b, "callback_data", None)
+                if cb and str(cb).startswith("cg_"):
+                    new_row.append(InlineKeyboardButton(b.text, callback_data=f"G{gid}|{cb}"))
+                else:
+                    new_row.append(b)
+            new_rows.append(new_row)
+        return InlineKeyboardMarkup(new_rows)
+    except Exception:
+        return reply_markup
+
+
 async def _safe_edit(message, text, reply_markup=None):
+    reply_markup = _scope_markup(reply_markup)
     try:
         await message.edit_text(
             text, parse_mode="HTML", reply_markup=reply_markup,
@@ -185,6 +248,7 @@ async def _safe_edit(message, text, reply_markup=None):
 
 
 async def _safe_reply(message, text, reply_markup=None):
+    reply_markup = _scope_markup(reply_markup)
     try:
         await message.reply_text(
             text, parse_mode="HTML", reply_markup=reply_markup,
@@ -811,7 +875,14 @@ async def inspect_message(update: Update, context: ContextTypes.DEFAULT_TYPE, ch
     """
     نقطة الدخول من فلتر المجموعات. تعيد True إذا عالجت الرسالة (حذف/مراجعة)،
     وFalse لتمريرها لبقية الفلاتر.
+    تُستخدم إعدادات المجموعة المحددة (chat_id) حصراً.
     """
+    store = get_store()
+    with store.use_chat(chat_id):
+        return await _inspect_message_impl(update, context, chat_id, user_id, first_name, cfg)
+
+
+async def _inspect_message_impl(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int, first_name: str, cfg=None):
     global _PROVIDER_WARNED
     msg = getattr(update, "message", None)
     if not msg or not user_id:
@@ -1306,7 +1377,94 @@ def _stats_text(store):
 # ---------------------------------------------------------------------------
 # معالج الأزرار
 # ---------------------------------------------------------------------------
+async def _audit_guard_change(context, user_id, gid, before, after):
+    """يسجّل تغيير إعدادات حماية المحتوى في سجل تعديلات المالك ويرسل الإشعار."""
+    try:
+        import tenant as _tenant
+        if before == after:
+            return
+        data = _load_bot_data()
+        gname = (data.get("groups", {}) or {}).get(str(gid)) or (data.get("channels", {}) or {}).get(str(gid)) or f"#{gid}"
+        actor = _LAST_ACTOR.get(user_id) or {}
+        changes = _tenant.diff_group_configs({"settings": before or {}}, {"settings": after or {}})
+        entries = _tenant.manager.record_audit(
+            user_id, actor.get("name") or f"مشرف {user_id}", gid, gname,
+            changes, change_type="content_guard", extra={"actor_username": actor.get("username", "")},
+        )
+        bot = getattr(context, "bot", None)
+        if bot is None or not entries:
+            return
+        for owner_id in _tenant.manager.load_rbac().get("owners", []):
+            for entry in entries[:5]:
+                try:
+                    await bot.send_message(chat_id=int(owner_id), text=_tenant.manager.format_audit_message(entry))
+                except Exception:
+                    pass
+    except Exception:
+        logging.exception("تعذّر تسجيل/إشعار تعديل إعدادات حماية المحتوى")
+
+
+_LAST_ACTOR = {}
+
+
 async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    user_id = query.from_user.id
+    raw = query.data or ""
+    m = re.match(r"^(?:G(-?\d+)\|)?cg_(.*)$", raw, re.DOTALL)
+    if not m:
+        return
+    gid, action = m.group(1), m.group(2)
+    store = get_store()
+
+    # صلاحية المجموعة المصرّح بها (RBAC + مشرف تيليجرام فعلي) عند فتح اللوحة من مجموعة محددة
+    if gid is not None:
+        allowed = False
+        try:
+            allowed = await _authorize_group(user_id, gid, context) and _has_permission(user_id, "manage_content_guard")
+        except Exception:
+            allowed = False
+        if not allowed:
+            try:
+                await query.answer("⛔ غير مصرّح لك بإدارة حماية المحتوى لهذه المجموعة.", show_alert=True)
+            except Exception:
+                pass
+            return
+    elif not _is_admin(user_id):
+        try:
+            await query.answer("⛔ هذه اللوحة مخصصة لمشرفي البوت المصرّح لهم فقط.", show_alert=True)
+        except Exception:
+            pass
+        return
+
+    actor = getattr(query, "from_user", None)
+    _LAST_ACTOR[user_id] = {
+        "name": getattr(actor, "full_name", None) or getattr(actor, "first_name", None) or f"مشرف {user_id}",
+        "username": getattr(actor, "username", "") or "",
+    }
+    before = store.settings(gid) if gid is not None else None
+    orig_data = getattr(query, "data", raw)
+    try:
+        query.data = "cg_" + action
+    except Exception:
+        pass
+    try:
+        ctx = store.use_chat(gid) if gid is not None else nullcontext()
+        with ctx:
+            await _callback_impl(update, context)
+            after = store.settings() if gid is not None else None
+    finally:
+        try:
+            query.data = orig_data
+        except Exception:
+            pass
+    if gid is not None:
+        await _audit_guard_change(context, user_id, gid, before, after)
+
+
+async def _callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query:
         return
@@ -1317,7 +1475,11 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         return
-    await query.answer()
+    try:
+        await query.answer()
+    except Exception:
+        # قد يكون تم الرد على الاستعلام مسبقاً (مثلاً عند التوجيه من المعالج العام)
+        pass
     _LAST_ADMIN["id"] = user_id
     clear_pending(user_id)
     store = get_store()
@@ -1372,7 +1534,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         m = re.match(r"^thr_(explicit_threshold|gore_threshold|url_threshold|review_threshold)$", action)
         if m:
-            _CG_PENDING[user_id] = {"action": "set_threshold", "key": m.group(1)}
+            _CG_PENDING[user_id] = {"action": "set_threshold", "key": m.group(1), "gid": store.current_chat()}
             await _safe_edit(
                 msg,
                 f"🎛️ أرسل القيمة الجديدة لعتبة <b>{_h(m.group(1))}</b> (بين 0 و1، مثال: 0.80).\n"
@@ -1397,7 +1559,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         m = re.match(r"^set_(max_media_mb|max_video_mb|max_frames)$", action)
         if m:
-            _CG_PENDING[user_id] = {"action": "set_limit", "key": m.group(1)}
+            _CG_PENDING[user_id] = {"action": "set_limit", "key": m.group(1), "gid": store.current_chat()}
             await _safe_edit(
                 msg,
                 f"⚙️ أرسل قيمة جديدة لـ <b>{_h(m.group(1))}</b>.\n"
@@ -1424,7 +1586,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         if action == "tu_add":
-            _CG_PENDING[user_id] = {"action": "add_user"}
+            _CG_PENDING[user_id] = {"action": "add_user", "gid": store.current_chat()}
             await _safe_edit(
                 msg,
                 "👤 أرسل معرّف المستخدم الرقمي (ID) للعضو الموثوق.\n"
@@ -1435,7 +1597,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         if action == "td_add":
-            _CG_PENDING[user_id] = {"action": "add_domain"}
+            _CG_PENDING[user_id] = {"action": "add_domain", "gid": store.current_chat()}
             await _safe_edit(
                 msg,
                 "🌐 أرسل النطاق الموثوق (مثال: <code>example.org</code>).\n"
@@ -1608,6 +1770,32 @@ _DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890
 
 
 async def handle_private_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    user_id = update.effective_user.id
+    pending = _CG_PENDING.get(user_id)
+    if not pending:
+        return False
+    store = get_store()
+    gid = pending.get("gid")
+    if gid is not None:
+        allowed = False
+        try:
+            allowed = await _authorize_group(user_id, gid, context) and _has_permission(user_id, "manage_content_guard")
+        except Exception:
+            allowed = False
+        if not allowed:
+            clear_pending(user_id)
+            return False
+    before = store.settings(gid) if gid is not None else None
+    ctx = store.use_chat(gid) if gid is not None else nullcontext()
+    with ctx:
+        handled = await _handle_private_input_impl(update, context)
+        after = store.settings() if gid is not None else None
+    if gid is not None and handled:
+        await _audit_guard_change(context, user_id, gid, before, after)
+    return handled
+
+
+async def _handle_private_input_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     user_id = update.effective_user.id
     pending = _CG_PENDING.get(user_id)
     if not pending:

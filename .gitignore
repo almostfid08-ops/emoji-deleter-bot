@@ -9,6 +9,14 @@ moderation_data.json
 moderation_data.json.corrupt.*
 content_guard_data.json
 content_guard_data.json.corrupt.*
+rbac_data.json
+rbac_data.json.corrupt.*
+audit_log.json
+audit_log.json.corrupt.*
+broadcast_history.json
+broadcast_history.json.corrupt.*
 *.tmp
+*.tmp.json
+test_run_latest.log
 .venv/
 venv/

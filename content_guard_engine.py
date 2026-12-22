@@ -15,6 +15,8 @@
 """
 from __future__ import annotations
 
+import contextvars
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -257,14 +259,30 @@ class ContentGuardStore:
         self._db = None
         self._mtime = None
         self._lock = threading.RLock()
+        # المجموعة النشطة حالياً (تُضبط أثناء فحص رسالة أو استعراض لوحة مجموعة) — None = الإعدادات الأصلية العامة
+        self._active_chat = contextvars.ContextVar("content_guard_active_chat", default=None)
 
-    # ---------- المخطط ----------
+    # ---------- نطاق المجموعة ----------
+    def current_chat(self):
+        return self._active_chat.get()
+
+    @contextmanager
+    def use_chat(self, chat_id):
+        """يستخدم إعدادات المجموعة المحددة مؤقتاً (آمن للتزامن عبر ContextVar)."""
+        token = self._active_chat.set(str(chat_id) if chat_id is not None else None)
+        try:
+            yield
+        finally:
+            self._active_chat.reset(token)
+
     def _new_db(self):
         return {
             "version": 1,
             "created_at": _now_iso(),
             "updated_at": _now_iso(),
             "settings": dict(DEFAULT_SETTINGS),
+            # إعدادات مستقلة لكل مجموعة: المفتاح = chat_id (نص) → إعدادات المجموعة
+            "group_settings": {},
             "exceptions": {"users": {}, "domains": {}},
             "admin_opt_in": [],
             "next_review_id": 1,
@@ -275,15 +293,14 @@ class ContentGuardStore:
             "stats": {"scans": 0, "clean": 0, "violations": 0, "errors": 0, "last_scan_at": None},
         }
 
-    def _ensure_schema(self, db):
-        db.setdefault("version", 1)
-        db.setdefault("created_at", _now_iso())
-        db.setdefault("updated_at", _now_iso())
-        settings = db.get("settings")
-        if not isinstance(settings, dict):
-            settings = {}
-        for k, v in DEFAULT_SETTINGS.items():
-            settings.setdefault(k, v)
+    def _normalize_settings(self, raw, base=None):
+        """يرجع نسخة إعدادات صالحة ومكتملة (base = قيمة ابتدائية)."""
+        defaults = dict(DEFAULT_SETTINGS)
+        if isinstance(base, dict):
+            defaults.update(base)
+        settings = dict(defaults)
+        if isinstance(raw, dict):
+            settings.update(raw)
         settings["enabled"] = bool(settings.get("enabled", False))
         settings["auto_ban"] = bool(settings.get("auto_ban", True))
         settings["notify_enabled"] = bool(settings.get("notify_enabled", True))
@@ -298,7 +315,23 @@ class ContentGuardStore:
         settings["max_media_mb"] = _safe_int(settings.get("max_media_mb"), 20, 1, 50)
         settings["max_video_mb"] = _safe_int(settings.get("max_video_mb"), 20, 1, 50)
         settings["max_frames"] = _safe_int(settings.get("max_frames"), 3, 1, 8)
-        db["settings"] = settings
+        return settings
+
+    def _ensure_schema(self, db):
+        db.setdefault("version", 1)
+        db.setdefault("created_at", _now_iso())
+        db.setdefault("updated_at", _now_iso())
+        db["settings"] = self._normalize_settings(db.get("settings"))
+        group_settings = db.get("group_settings")
+        if not isinstance(group_settings, dict):
+            group_settings = {}
+        normalized_groups = {}
+        for gid, raw in group_settings.items():
+            if isinstance(raw, dict):
+                # إعدادات المجموعة ترث الإعدادات الأصلية الحالية لأي مفتاح غير محفوظ بعد
+                normalized_groups[str(gid)] = self._normalize_settings(raw, base=db["settings"])
+        db["group_settings"] = normalized_groups
+
 
         exceptions = db.get("exceptions")
         if not isinstance(exceptions, dict):
@@ -393,17 +426,34 @@ class ContentGuardStore:
                 self._mtime = None
 
     # ---------- الإعدادات ----------
-    def settings(self):
-        return dict(self.load()["settings"])
+    def _settings_dict(self, db, chat_id=None):
+        """يرجع قاموس الإعدادات الفعلي للمجموعة المطلوبة (أو الإعدادات العامة عند عدم تحديد مجموعة)."""
+        gid = str(chat_id) if chat_id is not None else self._active_chat.get()
+        if gid:
+            group_settings = db.setdefault("group_settings", {})
+            if gid not in group_settings:
+                group_settings[gid] = self._normalize_settings({}, base=db.get("settings"))
+            return group_settings[gid]
+        return db["settings"]
 
-    def update_setting(self, key, value):
+    def has_group_settings(self, chat_id):
+        return str(chat_id) in self.load().get("group_settings", {})
+
+    def settings(self, chat_id=None):
+        with self._lock:
+            db = self.load()
+            return dict(self._settings_dict(db, chat_id))
+
+    def update_setting(self, key, value, chat_id=None):
         if key not in DEFAULT_SETTINGS:
             return None, "invalid_key"
         allowed_bool = {"enabled", "auto_ban", "notify_enabled", "scan_custom_emoji", "scan_documents"}
+        target = chat_id if chat_id is not None else self._active_chat.get()
         with self._lock:
             db = self.load()
+            settings = self._settings_dict(db, target)
             if key in allowed_bool:
-                db["settings"][key] = bool(value)
+                settings[key] = bool(value)
             elif key in ("explicit_threshold", "gore_threshold", "url_threshold", "review_threshold"):
                 try:
                     v = float(value)
@@ -411,18 +461,18 @@ class ContentGuardStore:
                     return None, "invalid_value"
                 if not (0.0 <= v <= 1.0):
                     return None, "invalid_value"
-                db["settings"][key] = round(v, 3)
+                settings[key] = round(v, 3)
             elif key == "sensitivity":
                 if value not in SENSITIVITY_PRESETS:
                     return None, "invalid_value"
-                db["settings"]["sensitivity"] = value
+                settings["sensitivity"] = value
                 preset = SENSITIVITY_PRESETS[value]
                 for k in ("explicit_threshold", "gore_threshold", "url_threshold", "review_threshold"):
-                    db["settings"][k] = preset[k]
+                    settings[k] = preset[k]
             elif key == "review_policy":
                 if value not in REVIEW_POLICIES:
                     return None, "invalid_value"
-                db["settings"]["review_policy"] = value
+                settings["review_policy"] = value
             elif key in ("max_media_mb", "max_video_mb"):
                 try:
                     v = int(value)
@@ -430,7 +480,7 @@ class ContentGuardStore:
                     return None, "invalid_value"
                 if not (1 <= v <= 50):
                     return None, "invalid_value"
-                db["settings"][key] = v
+                settings[key] = v
             elif key == "max_frames":
                 try:
                     v = int(value)
@@ -438,11 +488,11 @@ class ContentGuardStore:
                     return None, "invalid_value"
                 if not (1 <= v <= 8):
                     return None, "invalid_value"
-                db["settings"][key] = v
+                settings[key] = v
             else:
                 return None, "invalid_key"
             self.save(db)
-            return dict(db["settings"]), "ok"
+            return dict(settings), "ok"
 
     # ---------- الاستثناءات الموثوقة ----------
     def add_exception(self, user_id, note=""):

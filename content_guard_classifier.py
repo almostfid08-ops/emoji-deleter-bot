@@ -4,12 +4,8 @@
 
 الهدف: فصل مزوّد التحليل عن منطق البوت، بحيث يمكن استبداله لاحقاً دون تعديل بقية النظام.
 
-المزوّدات المدعومة (تُختار عبر CONTENT_GUARD_PROVIDER):
-  • openai       : OpenAI omni-moderation-latest (صور + نصوص مصاحبة).
-  • sightengine  : Sightengine (توافق خلفي).
-  • google_vision: Google Cloud Vision SafeSearch (توافق خلفي).
-  • custom       : أي API خارجي يعيد JSON بسيط {explicit, gore, reason}.
-  • none         : تعطيل تحليل الوسائط (يبقى فحص الروابط المعروفة فقط).
+مزوّد تحليل الوسائط المعتمد حصرياً: OpenAI omni-moderation-latest.
+تظل طبقة فحص الروابط مستقلة (Google Safe Browsing أو API مخصص اختياري).
 
 كل الدوال غير المتزامنة وآمنة ضد الأخطاء: أي فشل يعيد حالة خطأ ولا يوقف البوت.
 لا تخزّن هذه الطبقة أي وسائط؛ تتعامل مع البايتات في الذاكرة فقط.
@@ -78,44 +74,18 @@ class ClassifierError(Exception):
 
 
 def provider_name():
-    name = _env("CONTENT_GUARD_PROVIDER", "auto").lower()
-    if name == "auto":
-        if _env("OPENAI_API_KEY"):
-            return "openai"
-        if _env("SIGHTENGINE_API_USER") and _env("SIGHTENGINE_API_SECRET"):
-            return "sightengine"
-        if _env("GOOGLE_VISION_API_KEY"):
-            return "google_vision"
-        if _env("CONTENT_GUARD_API_URL"):
-            return "custom"
-        return "none"
-    return name
+    """OpenAI هو مزوّد تحليل الصور الوحيد المعتمد في هذا الإصدار."""
+    return "openai"
 
 
 def provider_status():
-    """وصف مختصر لحالة المزوّد لعرضه في اللوحة (لا يكشف أي مفتاح)."""
-    name = provider_name()
-    if name == "openai":
-        if _env("OPENAI_API_KEY"):
-            return {"provider": "openai", "available": True, "label": "OpenAI Omni Moderation (omni-moderation-latest)"}
-        return {"provider": "openai", "available": False, "label": "OpenAI Omni Moderation — OPENAI_API_KEY غير مضبوط"}
-    if name == "sightengine":
-        if _env("SIGHTENGINE_API_USER") and _env("SIGHTENGINE_API_SECRET"):
-            return {"provider": "sightengine", "available": True, "label": "Sightengine (صور)"}
-        return {"provider": "sightengine", "available": False, "label": "Sightengine — المفاتيح ناقصة"}
-    if name == "google_vision":
-        if _env("GOOGLE_VISION_API_KEY"):
-            return {"provider": "google_vision", "available": True, "label": "Google Vision SafeSearch"}
-        return {"provider": "google_vision", "available": False, "label": "Google Vision — المفتاح ناقص"}
-    if name == "custom":
-        if _env("CONTENT_GUARD_API_URL"):
-            return {"provider": "custom", "available": True, "label": "مزوّد مخصص"}
-        return {"provider": "custom", "available": False, "label": "مزوّد مخصص — الرابط ناقص"}
-    return {
-        "provider": "none",
-        "available": False,
-        "label": "غير مفعّل — أضف مفاتيح مزوّد التحليل",
-    }
+    """حالة OpenAI دون كشف المفتاح أو أي جزء منه."""
+    key = _env("OPENAI_API_KEY")
+    if key:
+        return {"provider": "openai", "available": True,
+                "label": "OpenAI Omni Moderation (omni-moderation-latest)"}
+    return {"provider": "openai", "available": False,
+            "label": "OpenAI Omni Moderation — مفتاح OPENAI_API_KEY ناقص"}
 
 
 def _session_timeout():
@@ -161,59 +131,46 @@ def _guess_image_mime(blob):
 
 
 async def _analyze_openai(blob):
-    """تحليل صورة عبر OpenAI Omni Moderation باستخدام data URL.
-
-    لا تُحفظ الصورة محلياً أو في قاعدة البيانات؛ تُرسل مباشرة إلى واجهة
-    Moderations API ثم تُهمل الاستجابة التفصيلية بعد استخراج الدرجات.
-    """
+    """تحليل صورة عبر OpenAI Moderation API باستخدام data URL للصورة."""
     api_key = _env("OPENAI_API_KEY")
     if not api_key:
-        raise ClassifierError("متغير OPENAI_API_KEY غير مضبوط")
+        raise ClassifierError("متغير OPENAI_API_KEY غير مضبوط في بيئة التشغيل")
 
+    model = _env("OPENAI_MODERATION_MODEL", "omni-moderation-latest").strip()
+    if not model:
+        model = "omni-moderation-latest"
     mime, _filename = _guess_image_mime(blob)
-    # Omni Moderation يقبل JPEG/PNG/WEBP. ملفات HEIC تُحوّل إلى JPEG
-    # عند الإمكان حتى لا تفشل بسبب صيغة غير مدعومة.
-    if mime == "image/heic":
-        try:
-            from PIL import Image
-            import io
-            with Image.open(io.BytesIO(blob)) as im:
-                output = io.BytesIO()
-                im.convert("RGB").save(output, format="JPEG", quality=90)
-                blob = output.getvalue()
-            mime = "image/jpeg"
-        except Exception as exc:
-            raise ClassifierError(f"صيغة HEIC غير مدعومة للتحليل: {exc}")
-
-    import base64
-    data_url = f"data:{mime};base64," + base64.b64encode(blob).decode("ascii")
+    encoded = base64.b64encode(bytes(blob)).decode("ascii")
+    data_url = f"data:{mime};base64,{encoded}"
     payload = await _post_json(
         "https://api.openai.com/v1/moderations",
-        json={
-            "model": _env("OPENAI_MODERATION_MODEL", "omni-moderation-latest"),
-            "input": [{"type": "image_url", "image_url": {"url": data_url}}],
-        },
-        headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": model, "input": [{"type": "image_url", "image_url": {"url": data_url}}]},
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
     )
     results = payload.get("results") or []
-    if not results or not isinstance(results[0], dict):
-        raise ClassifierError("استجابة OpenAI Moderation فارغة أو غير صالحة")
-
-    result = results[0]
+    if not results:
+        raise ClassifierError("استجابة OpenAI لا تحتوي على results")
+    result = results[0] or {}
     scores = result.get("category_scores") or {}
+    flagged = result.get("flagged") is True
+
+    # لا نعتبر فئة violence العامة دليلاً كافياً على الدماء؛ نستخدم violence/graphic.
+    explicit = _clamp(scores.get("sexual", 0.0))
+    gore = _clamp(scores.get("violence/graphic", 0.0))
+    # بعض إصدارات الاستجابة قد تعيد مفاتيح الفئات بصيغة مختلفة؛ لا نخمن من flagged وحده.
     categories = result.get("categories") or {}
-    # فئات sexual و violence و violence/graphic تدعم الصور وفق التوثيق.
-    # sexual/minors فئة نصية فقط؛ لا نعتمد عليها لتصنيف الصور.
-    explicit = _clamp(scores.get("sexual", 0))
-    violence = _clamp(scores.get("violence", 0))
-    graphic_violence = _clamp(scores.get("violence/graphic", 0))
-    gore = max(graphic_violence, violence * 0.75)
+    if not explicit and categories.get("sexual"):
+        explicit = _clamp(scores.get("sexual", 0.0))
+    if not gore and categories.get("violence/graphic"):
+        gore = _clamp(scores.get("violence/graphic", 0.0))
 
     reasons = []
-    if categories.get("sexual") or explicit >= 0.01:
-        reasons.append(f"محتوى جنسي/إباحي ({explicit:.2f})")
-    if categories.get("violence/graphic") or categories.get("violence") or gore >= 0.01:
-        reasons.append(f"عنف/دماء ({gore:.2f})")
+    if explicit > 0:
+        reasons.append(f"محتوى جنسي (OpenAI: {explicit:.3f})")
+    if gore > 0:
+        reasons.append(f"عنف/دموية صريحة (OpenAI: {gore:.3f})")
+    if flagged and not reasons:
+        reasons.append("OpenAI صنّف المحتوى مخالفاً، لكن دون درجة ضمن فئات الحماية المحددة")
 
     return MediaAnalysis(
         explicit=explicit,
@@ -221,11 +178,8 @@ async def _analyze_openai(blob):
         reason="، ".join(reasons) or "لا إشارات قوية",
         provider="openai",
         available=True,
-        details={
-            "model": payload.get("model", _env("OPENAI_MODERATION_MODEL", "omni-moderation-latest")),
-            "flagged": bool(result.get("flagged", False)),
-            "categories": {k: bool(v) for k, v in categories.items() if k in ("sexual", "violence", "violence/graphic")},
-        },
+        details={"flagged": flagged, "model": model,
+                 "categories": categories, "category_scores": scores},
     )
 
 
@@ -349,13 +303,7 @@ async def analyze_image(blob):
     try:
         if name == "openai":
             return await asyncio.wait_for(_analyze_openai(blob), timeout=_env_float("CONTENT_GUARD_PROVIDER_TIMEOUT", DEFAULT_TIMEOUT, 3, 90))
-        if name == "sightengine":
-            return await asyncio.wait_for(_analyze_sightengine(blob), timeout=_env_float("CONTENT_GUARD_PROVIDER_TIMEOUT", DEFAULT_TIMEOUT, 3, 90))
-        if name == "google_vision":
-            return await asyncio.wait_for(_analyze_google_vision(blob), timeout=_env_float("CONTENT_GUARD_PROVIDER_TIMEOUT", DEFAULT_TIMEOUT, 3, 90))
-        if name == "custom":
-            return await asyncio.wait_for(_analyze_custom(blob), timeout=_env_float("CONTENT_GUARD_PROVIDER_TIMEOUT", DEFAULT_TIMEOUT, 3, 90))
-        return MediaAnalysis(provider=name, available=False, error="لم يتم ضبط مزوّد تحليل الوسائط")
+        return MediaAnalysis(provider=name, available=False, error="مزوّد OpenAI غير متاح")
     except asyncio.TimeoutError:
         logging.warning("مهلة تحليل الوسائط انتهت (المزوّد: %s)", name)
         return MediaAnalysis(provider=name, available=False, error="انتهت مهلة مزوّد التحليل")

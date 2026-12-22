@@ -8,6 +8,7 @@ import asyncio
 import json
 import re
 import html as html_lib
+import threading
 from datetime import datetime, timedelta, timezone
 from aiohttp import web
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ChatPermissions
@@ -33,6 +34,8 @@ except Exception:
 import moderation
 # وحدة مستقلة لحماية المجموعة من المحتوى الإباحي والعنيف (صور/فيديو/ملصقات/روابط)
 import content_guard
+# نظام تعدد المجموعات: صلاحيات المشرفين (RBAC) + سجل التعديلات + سجل الإذاعات
+import tenant
 
 # (اختياري) مكتبة Telethon: تُستخدم فقط لميزة «تاغ الكل» لجلب قائمة أعضاء المجموعة كاملة عبر MTProto.
 # إن لم تكن مثبّتة أو لم تُضبط المتغيرات أدناه يعمل البوت كالمعتاد بالاعتماد على سجل الأعضاء.
@@ -50,9 +53,12 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN")
 TG_API_ID = os.environ.get("TG_API_ID")
 TG_API_HASH = os.environ.get("TG_API_HASH")
 INITIAL_ADMINS = [1611988598, 7065061464]
-DATA_FILE = "bot_data.json"
-ACTIVITY_FILE = "member_activity.json"
-DATA_BACKUP_FILE = "bot_data.before_group_settings.json"
+DATA_FILE = os.environ.get("BOT_DATA_FILE") or "bot_data.json"
+ACTIVITY_FILE = os.environ.get("MEMBER_ACTIVITY_FILE") or "member_activity.json"
+DATA_BACKUP_FILE = (DATA_FILE + ".before_group_settings.json") if os.environ.get("BOT_DATA_FILE") else "bot_data.before_group_settings.json"
+
+# ملفات RBAC/السجلات/الإذاعات تُخزَّن بجانب bot_data.json
+tenant.configure(DATA_FILE)
 
 # توقيت الجزائر (UTC+1 بدون توقيت صيفي) يُستخدم في الإشعارات فقط
 LOCAL_TZ = timezone(timedelta(hours=1))
@@ -531,9 +537,33 @@ def load_data():
     return default_data()
 
 
+_DATA_LOCK = threading.RLock()
+
+
 def save_data(data):
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    """
+    كتابة ذرّية لملف البيانات: كتابة نسخة مؤقتة كاملة ثم استبدال الملف الأصلي دفعة واحدة،
+    مع قفل يمنع تداخل الكتابات المتزامنة (حماية من تلف الملف أو فقدان تعديلات).
+    """
+    with _DATA_LOCK:
+        directory = os.path.dirname(os.path.abspath(DATA_FILE)) or "."
+        os.makedirs(directory, exist_ok=True)
+        tmp_path = f"{DATA_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp_path, DATA_FILE)
+        finally:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
     invalidate_tag_cfg()
 
 
@@ -557,12 +587,58 @@ def migrate_on_startup():
 
 def is_bot_admin(user_id):
     data = load_data()
-    return user_id in data.get("admins", [])
+    try:
+        tenant.manager.ensure_initialized(data, INITIAL_ADMINS)
+        tenant.manager.sync_legacy_admins(data)
+        return tenant.manager.is_admin(user_id)
+    except Exception:
+        logging.exception("تعذّر فحص صلاحية المشرف عبر RBAC؛ استخدام القائمة القديمة مؤقتاً")
+        return user_id in data.get("admins", [])
+
+
+async def content_guard_authorize(user_id, gid, ctx=None):
+    """وسيط صلاحية وحدة حماية المحتوى: يستخدم RBAC + المشرف الفعلي (ctx متاح عند الاتصال من تيليجرام)."""
+    return await can_manage_group(ctx, user_id, gid)
+
+
+async def content_guard_scoped_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    مدخل أزرار حماية المحتوى المرتبطة بمجموعة (G<id>|cg_...): يلغي أي انتظار نصي قديم
+    ثم يفوّض التحقق من الصلاحية والتنفيذ إلى content_guard.callback.
+    """
+    query = getattr(update, "callback_query", None)
+    if query and re.match(r"^G-?\d+\|cg_", query.data or ""):
+        user_id = query.from_user.id
+        WAITING_STATES[user_id] = None
+        moderation.clear_pending(user_id)
+    return await content_guard.callback(update, context)
+
+
+def has_bot_permission(user_id, permission):
+    try:
+        data = load_data()
+        tenant.manager.ensure_initialized(data, INITIAL_ADMINS)
+        tenant.manager.sync_legacy_admins(data)
+        return tenant.manager.has_permission(user_id, permission)
+    except Exception:
+        return False
 
 
 def is_main_admin(user_id):
     """المشرف الرئيسي (المالك): الوحيد الذي يصل إلى كل المجموعات ويضيف مشرفين جدداً."""
-    return user_id in INITIAL_ADMINS
+    uid = None
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return False
+    if uid in INITIAL_ADMINS:
+        return True
+    try:
+        data = load_data()
+        tenant.manager.ensure_initialized(data, INITIAL_ADMINS)
+        return tenant.manager.is_owner(uid)
+    except Exception:
+        return False
 
 
 async def is_group_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int) -> bool:
@@ -588,11 +664,12 @@ async def is_real_group_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int, 
         return False
 
 
-async def can_manage_group(context: ContextTypes.DEFAULT_TYPE, user_id: int, chat_id) -> bool:
+async def can_manage_group(context: ContextTypes.DEFAULT_TYPE, user_id: int, chat_id, permission=None) -> bool:
     """
     فحص الصلاحية الإلزامي لأي إعداد/إذاعة على مجموعة أو قناة:
-    • المشرف الرئيسي: مسموح له بكل شيء.
-    • مشرف البوت العادي: يجب أن يكون مشرفاً فعلياً في تلك المجموعة (فحص حي عبر getChatMember).
+    • المشرف الرئيسي (المالك): مسموح له بكل شيء.
+    • مشرف البوت العادي: يجب أن تكون المجموعة/القناة ضمن المجموعات المصرّح له بها في RBAC
+      وأن يكون مشرفاً فعلياً فيها (فحص حي عبر getChatMember)، وأن يملك الصلاحية المطلوبة إن حُدّدت.
     • أي شخص آخر: مرفوض.
     """
     if is_main_admin(user_id):
@@ -603,18 +680,36 @@ async def can_manage_group(context: ContextTypes.DEFAULT_TYPE, user_id: int, cha
         cid = int(chat_id)
     except (TypeError, ValueError):
         return False
+    try:
+        tenant.manager.ensure_initialized(load_data(), INITIAL_ADMINS)
+        if not tenant.manager.is_group_granted(user_id, str(cid)):
+            return False
+        if permission and not tenant.manager.has_permission(user_id, permission):
+            return False
+    except Exception:
+        return False
     return await is_real_group_admin(context, cid, user_id)
 
 
 async def filter_manageable(context: ContextTypes.DEFAULT_TYPE, user_id: int, mapping):
     """
-    يفلتر قاموساً {id: title} ويُبقي فقط ما يملك المستخدم صلاحية إدارته (فحص حي لكل مجموعة/قناة).
-    المشرف الرئيسي يرى الكل. الأخطاء (البوت أُخرج/لا صلاحيات) تُعامَل كرفض دون أن يتعطل شيء.
+    يفلتر قاموساً {id: title} ويُبقي فقط ما يملك المستخدم صلاحية إدارته
+    (RBAC + فحص حي لكل مجموعة/قناة). المشرف الرئيسي يرى الكل.
     """
     mapping = dict(mapping or {})
     if is_main_admin(user_id):
         return mapping
     if not is_bot_admin(user_id):
+        return {}
+
+    try:
+        tenant.manager.ensure_initialized(load_data(), INITIAL_ADMINS)
+        granted = tenant.manager.allowed_groups(user_id)
+    except Exception:
+        granted = set()
+    if granted is not None:
+        mapping = {g: t for g, t in mapping.items() if str(g) in granted}
+    if not mapping:
         return {}
 
     sem = asyncio.Semaphore(10)
@@ -626,7 +721,7 @@ async def filter_manageable(context: ContextTypes.DEFAULT_TYPE, user_id: int, ma
             except Exception:
                 return gid, False
 
-    results = await asyncio.gather(*[check(g) for g in mapping]) if mapping else []
+    results = await asyncio.gather(*[check(g) for g in mapping])
     return {g: mapping[g] for g, ok in results if ok}
 
 
@@ -916,16 +1011,18 @@ SCOPED_PREFIXES = (
     "manage_tag_calls", "tcall_",
     "manage_silent", "toggle_silent", "silent_durations", "dur_", "set_silent_schedule", "edit_silent_msg",
     "manage_rescue", "rescue_",
-    "add_word", "clear_words",
+    "manage_words", "add_word", "clear_words",
     "manage_emojis", "add_emoji", "clear_emojis",
     "manage_links", "toggle_block_all_links", "add_link", "clear_links",
     "manage_stickers", "toggle_block_stickers", "toggle_block_animated",
+    "cg_menu", "cg_",
 )
 
 # الإجراءات التي تُفتح من القائمة الرئيسية: تبدأ بسؤال المشرف عن المجموعة المراد ضبطها
 SCOPE_ENTRY_ACTIONS = {
-    "manage_settings", "manage_silent", "manage_rescue", "manage_emojis",
+    "manage_settings", "manage_silent", "manage_rescue", "manage_words", "manage_emojis",
     "manage_links", "manage_stickers", "manage_purge", "manage_tag_calls",
+    "cg_menu",
 }
 
 # بادئات إجراءات الاشتراك الإجباري التي تحمل معرّف المجموعة في نهايتها (الأطول أولاً)
@@ -986,10 +1083,12 @@ def get_main_admin_keyboard(is_main=True):
         [InlineKeyboardButton("📖 دليل أوامر الإشراف", callback_data="show_cmd_help")],
     ]
     if is_main:
+        keyboard.append([InlineKeyboardButton("👥 إدارة المشرفين", callback_data="manage_admins")])
         keyboard.append([InlineKeyboardButton("👤 إضافة مشرف جديد", callback_data="add_admin")])
     keyboard += [
-        [InlineKeyboardButton("⛔ الكلمات المحظورة", callback_data="manage_words"),
+        [InlineKeyboardButton("⛔ الكلمات المحظورة (لكل مجموعة)", callback_data="manage_words"),
          InlineKeyboardButton("😀 الإيموجيات المحظورة", callback_data="manage_emojis")],
+        [InlineKeyboardButton("🧠 مركز الكلمات الذكي (كشف متقدم)", callback_data="fw_menu")],
         [InlineKeyboardButton("🔗 الروابط المحظورة", callback_data="manage_links"),
          InlineKeyboardButton("🎭 الملصقات المتحركة", callback_data="manage_stickers")],
         [InlineKeyboardButton("🔞 حماية المجموعة من المحتوى الإباحي والعنيف", callback_data="cg_menu")]
@@ -2618,6 +2717,29 @@ async def show_group_chooser(query, context, user_id, action, bot_data):
 
 async def scoped_action_handler(query, context, user_id, action, gid, bot_data, cfg, is_main):
     """
+    غلاف يسجّل كل تغيير في إعدادات المجموعة (فرق قبل/بعد التنفيذ) ويرسل إشعاراً للمشرف الرئيسي فقط.
+    """
+    before = copy.deepcopy(cfg)
+    try:
+        return await _scoped_action_handler_impl(query, context, user_id, action, gid, bot_data, cfg, is_main)
+    finally:
+        try:
+            after = ensure_group_cfg(bot_data, gid)
+            changes = tenant.diff_group_configs(before, after)
+            if changes:
+                _, actor_name, actor_username = _actor_from_query(query)
+                gname = bot_data.get("groups", {}).get(str(gid)) or bot_data.get("channels", {}).get(str(gid)) or f"#{gid}"
+                entries = tenant.manager.record_audit(
+                    user_id, actor_name, gid, gname, changes,
+                    change_type="group_settings", extra={"actor_username": actor_username},
+                )
+                await notify_owners_audit(context, entries)
+        except Exception:
+            logging.exception("تعذّر تسجيل/إشعار تغيير إعدادات المجموعة")
+
+
+async def _scoped_action_handler_impl(query, context, user_id, action, gid, bot_data, cfg, is_main):
+    """
     كل إعدادات المجموعة الواحدة (الكلمات، الإيموجي، الروابط، الملصقات، الوضع الصامت، الاستغاثة، المسح،
     منادات التاغ، الإشعارات والحماية). تُنفَّذ دائماً على إعدادات المجموعة المختارة فقط (cfg)،
     وقد تم التحقق من صلاحية المستخدم عليها قبل الوصول إلى هنا.
@@ -3043,6 +3165,566 @@ async def resolve_broadcast_targets(context: ContextTypes.DEFAULT_TYPE, user_id:
     return [], None
 
 
+# ===========================================================================
+# RBAC: إدارة المشرفين + إشعارات سجل التعديلات + أدوات الإذاعة القابلة لإعادة الاستخدام
+# ===========================================================================
+def _actor_from_query(query):
+    user = getattr(query, "from_user", None)
+    uid = getattr(user, "id", None)
+    name = getattr(user, "full_name", None) or getattr(user, "first_name", None) or f"مشرف {uid}"
+    return uid, name, getattr(user, "username", "") or ""
+
+
+def _actor_from_message(message):
+    user = getattr(message, "from_user", None)
+    uid = getattr(user, "id", None)
+    name = getattr(user, "full_name", None) or getattr(user, "first_name", None) or f"مشرف {uid}"
+    return uid, name, getattr(user, "username", "") or ""
+
+
+def _owner_ids():
+    try:
+        return [int(x) for x in tenant.manager.load_rbac().get("owners", [])]
+    except Exception:
+        return []
+
+
+async def notify_owners_audit(context, entries):
+    """يرسل إشعارات تعديل الإعدادات إلى المشرف الرئيسي فقط."""
+    if not entries:
+        return
+    bot = getattr(context, "bot", None)
+    owners = _owner_ids()
+    if bot is None or not owners:
+        return
+    for owner_id in owners:
+        for entry in entries[:10]:
+            try:
+                await bot.send_message(
+                    chat_id=owner_id,
+                    text=tenant.manager.format_audit_message(entry),
+                )
+            except Exception:
+                logging.exception("تعذّر إرسال إشعار تعديل الإعدادات للمالك %s", owner_id)
+
+
+def _group_display_name(bot_data, gid):
+    return (
+        (bot_data or {}).get("groups", {}).get(str(gid))
+        or (bot_data or {}).get("channels", {}).get(str(gid))
+        or f"#{gid}"
+    )
+
+
+def _filter_audit_changes(changes):
+    """استبعاد طوابع التحديث الداخلية حتى لا تظهر كتغييرات إعدادات وهمية."""
+    ignored_suffixes = ("updated_at", "created_at")
+    return [c for c in (changes or []) if not str(c.get("field", "")).endswith(ignored_suffixes)]
+
+
+async def record_group_audit(context, user_id, actor_name, actor_username, gid, before, after,
+                             change_type="group_settings"):
+    """يسجّل فرق إعدادات مجموعة/قناة في سجل المالك ويرسل الإشعار للمالك فقط."""
+    changes = _filter_audit_changes(tenant.diff_group_configs(before or {}, after or {}))
+    if not changes:
+        return []
+    data = load_data()
+    entries = tenant.manager.record_audit(
+        user_id, actor_name or f"مشرف {user_id}", gid, _group_display_name(data, gid),
+        changes, change_type=change_type,
+        extra={"actor_username": actor_username or ""},
+    )
+    await notify_owners_audit(context, entries)
+    return entries
+
+
+def _force_sub_changes(before, after):
+    return _filter_audit_changes(tenant.diff_group_configs(
+        {"force_sub": before or {}}, {"force_sub": after or {}},
+    ))
+
+
+async def record_force_sub_audit(context, user_id, actor_name, actor_username, gid, before, after,
+                                 change_type="force_sub"):
+    changes = _force_sub_changes(before, after)
+    if not changes:
+        return []
+    data = load_data()
+    entries = tenant.manager.record_audit(
+        user_id, actor_name or f"مشرف {user_id}", gid, _group_display_name(data, gid),
+        changes, change_type=change_type,
+        extra={"actor_username": actor_username or ""},
+    )
+    await notify_owners_audit(context, entries)
+    return entries
+
+
+def _admin_audit_snapshot(entry):
+    if not entry:
+        return {}
+    return {k: copy.deepcopy(entry.get(k)) for k in ("name", "role", "permissions", "allowed_groups")}
+
+
+async def record_admin_audit(context, actor_id, actor_name, actor_username, target_id,
+                             before, after, change_type="rbac"):
+    changes = _filter_audit_changes(tenant.diff_group_configs(
+        {"admin": _admin_audit_snapshot(before)}, {"admin": _admin_audit_snapshot(after)},
+    ))
+    if not changes:
+        return []
+    target_name = (after or before or {}).get("name") or f"مشرف {target_id}"
+    entries = tenant.manager.record_audit(
+        actor_id, actor_name or f"مشرف {actor_id}", f"admin:{target_id}",
+        f"المشرف {target_name} ({target_id})", changes, change_type=change_type,
+        extra={"actor_username": actor_username or "", "target_admin_id": target_id},
+    )
+    await notify_owners_audit(context, entries)
+    return entries
+
+
+async def moderation_callback_guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """حماية أزرار مركز الكلمات المحظورة (fw_) بصلاحية RBAC قبل تمريرها للوحدة."""
+    query = update.callback_query
+    if not query:
+        return
+    user_id = query.from_user.id
+    if not is_bot_admin(user_id):
+        try:
+            await query.answer("⛔ هذه اللوحة مخصصة لمشرفي البوت فقط.", show_alert=True)
+        except Exception:
+            pass
+        return
+    if not has_bot_permission(user_id, "manage_filters"):
+        try:
+            await query.answer("⛔ لا تملك صلاحية إدارة الكلمات المحظورة والفلاتر.", show_alert=True)
+        except Exception:
+            pass
+        return
+    WAITING_STATES[user_id] = None
+    moderation.clear_pending(user_id)
+    CURRENT_GROUP.pop(user_id, None)
+    content_guard.clear_pending(user_id)
+    return await moderation.moderation_callback(update, context)
+
+
+def _permission_for_action(action):
+    """الصلاحية المطلوبة لكل إجراء إداري (None = متاح لأي مشرف في البوت)."""
+    if not action:
+        return None
+    if action in ("manage_admins", "adm_add") or action.startswith("adm_"):
+        return "manage_admins"
+    if action.startswith("cg_"):
+        return "manage_content_guard"
+    if action == "manage_force_sub" or action.startswith("fs_"):
+        return "manage_force_sub"
+    if action.startswith("bc_") or action.startswith("bc"):
+        return "broadcast"
+    if action in ("manage_settings",) or action.startswith("cfg_"):
+        return "manage_group_settings"
+    filter_prefixes = (
+        "manage_words", "add_word", "clear_words", "manage_emojis", "add_emoji", "clear_emojis",
+        "manage_links", "toggle_block_all_links", "add_link", "clear_links",
+        "manage_stickers", "toggle_block_stickers", "toggle_block_animated",
+        "manage_purge", "purge_", "manage_tag_calls", "tcall_",
+        "manage_silent", "toggle_silent", "silent_durations", "dur_", "set_silent_schedule", "edit_silent_msg",
+        "manage_rescue", "rescue_", "manage_inline_bots", "inline_bot_",
+    )
+    if action.startswith(filter_prefixes):
+        return "manage_filters"
+    return None
+
+
+def _scope_of_group(gid):
+    return str(gid) if gid is not None else ""
+
+
+def _admin_role_label(role):
+    return tenant.ROLE_LABELS.get(role, role or "-")
+
+
+def _groups_text_for_admin(entry, groups, channels):
+    allowed = entry.get("allowed_groups") or []
+    if entry.get("role") == tenant.ROLE_OWNER or tenant.WILDCARD in allowed:
+        return "🌐 كل المجموعات والقنوات"
+    if not allowed:
+        return "لا توجد مجموعات مسموح بها"
+    names = []
+    for gid in allowed:
+        name = groups.get(str(gid)) or channels.get(str(gid)) or f"#{gid}"
+        names.append(name)
+    return "، ".join(names)
+
+
+def get_admin_management_text():
+    data = load_data()
+    groups = data.get("groups", {})
+    channels = data.get("channels", {})
+    admins = tenant.manager.list_admins()
+    lines = [
+        "👥 **إدارة المشرفين**",
+        "",
+        f"عدد الحسابات المسجلة: {len(admins)}",
+        "المشرف الرئيسي (المالك) محمي ولا يمكن حذفه أو تعديل صلاحياته.",
+        "",
+    ]
+    for e in admins:
+        perms = e.get("permissions") or []
+        if e.get("role") == tenant.ROLE_OWNER:
+            perms_text = "كل الصلاحيات"
+        else:
+            perm_names = [tenant.PERMISSIONS.get(p, p).split(" (")[0] for p in perms if p in tenant.PERMISSIONS]
+            perms_text = "، ".join(perm_names) if perm_names else "لا توجد صلاحيات"
+        lines.extend([
+            f"• **{e.get('name') or 'بدون اسم'}** — ID: `{e.get('id')}` — {_admin_role_label(e.get('role'))}",
+            f"  ⚙️ الصلاحيات: {perms_text}",
+            f"  🏘️ المجموعات المسموح بها: {_groups_text_for_admin(e, groups, channels)}",
+            f"  📅 تاريخ الإضافة: {e.get('added_at') or '—'}",
+        ])
+    return "\n".join(lines)
+
+
+def get_admin_management_keyboard():
+    rows = []
+    for e in tenant.manager.list_admins():
+        uid = e.get("id")
+        role = e.get("role")
+        title = f"{'👑' if role == tenant.ROLE_OWNER else '🛡️' if role == tenant.ROLE_ADMIN else '🔹'} {e.get('name') or uid} ({uid})"
+        rows.append([InlineKeyboardButton(title, callback_data=f"adm_view_{uid}")])
+        if role != tenant.ROLE_OWNER:
+            rows.append([
+                InlineKeyboardButton("✏️ تعديل الصلاحيات", callback_data=f"adm_perm_{uid}"),
+                InlineKeyboardButton("🏘️ إدارة المجموعات المسموحة", callback_data=f"adm_groups_{uid}"),
+            ])
+            rows.append([
+                InlineKeyboardButton("🗑️ حذف المشرف", callback_data=f"adm_del_{uid}"),
+            ])
+    rows.append([InlineKeyboardButton("📜 سجل التعديلات", callback_data="adm_audit_0")])
+    rows.append([InlineKeyboardButton("👤 إضافة مشرف جديد", callback_data="add_admin")])
+    rows.append([InlineKeyboardButton("🔙 رجوع", callback_data="main_menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def get_admin_view_text(entry):
+    data = load_data()
+    groups = data.get("groups", {})
+    channels = data.get("channels", {})
+    perms = entry.get("permissions") or []
+    if entry.get("role") == tenant.ROLE_OWNER:
+        perms_text = "كل الصلاحيات (مالك)"
+    else:
+        perms_text = "\n".join(
+            f"• {tenant.PERMISSIONS[p]}" for p in tenant.PERMISSIONS if p in perms
+        ) or "لا توجد صلاحيات"
+    username = entry.get("username") or ""
+    lines = [
+        "👤 **بطاقة المشرف**",
+        "",
+        f"• الاسم: **{entry.get('name') or '-'}**",
+        f"• Telegram ID: `{entry.get('id')}`",
+        f"• اليوزر: {('@' + username.lstrip('@')) if username else '—'}",
+        f"• الدور: {_admin_role_label(entry.get('role'))}",
+        f"• تاريخ الإضافة: {entry.get('added_at') or '—'}",
+        f"• المجموعات المسموح بها: {_groups_text_for_admin(entry, groups, channels)}",
+        "",
+        "⚙️ **الصلاحيات:**",
+        perms_text,
+    ]
+    return "\n".join(lines)
+
+
+def get_admin_view_keyboard(entry):
+    uid = entry.get("id")
+    rows = []
+    if entry.get("role") != tenant.ROLE_OWNER:
+        rows.append([InlineKeyboardButton("✏️ تعديل الصلاحيات", callback_data=f"adm_perm_{uid}"),
+                     InlineKeyboardButton("🏘️ إدارة المجموعات المسموحة", callback_data=f"adm_groups_{uid}")])
+        rows.append([InlineKeyboardButton("🗑️ حذف المشرف", callback_data=f"adm_del_{uid}")])
+    rows.append([InlineKeyboardButton("🔙 رجوع لقائمة المشرفين", callback_data="manage_admins")])
+    return InlineKeyboardMarkup(rows)
+
+
+def get_admin_permissions_text(entry):
+    lines = [
+        f"✏️ **صلاحيات المشرف:** {entry.get('name')} (`{entry.get('id')}`)",
+        "",
+        f"الدور الحالي: {_admin_role_label(entry.get('role'))}",
+        "",
+        "اضغط على أي صلاحية لتفعيلها أو تعطيلها:",
+    ]
+    return "\n".join(lines)
+
+
+def get_admin_permissions_keyboard(entry):
+    uid = entry.get("id")
+    role = entry.get("role")
+    perms = entry.get("permissions") or []
+    rows = []
+    rows.append([
+        InlineKeyboardButton(
+            ("✅ " if role == tenant.ROLE_ADMIN else "") + "🛡️ مشرف إدارة",
+            callback_data=f"adm_role_{uid}_{tenant.ROLE_ADMIN}",
+        ),
+        InlineKeyboardButton(
+            ("✅ " if role == tenant.ROLE_MODERATOR else "") + "🔹 مشرف محدود",
+            callback_data=f"adm_role_{uid}_{tenant.ROLE_MODERATOR}",
+        ),
+    ])
+    for code, label in tenant.PERMISSIONS.items():
+        mark = "✅" if code in perms else "⬜"
+        rows.append([InlineKeyboardButton(f"{mark} {label}", callback_data=f"adm_toggle_{uid}_{code}")])
+    rows.append([InlineKeyboardButton("🔙 رجوع", callback_data=f"adm_view_{uid}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def get_admin_groups_text(entry):
+    data = load_data()
+    groups = data.get("groups", {})
+    channels = data.get("channels", {})
+    lines = [
+        f"🏘️ **المجموعات المسموح بها للمشرف:** {entry.get('name')} (`{entry.get('id')}`)",
+        "",
+        f"الحالة الحالية: {_groups_text_for_admin(entry, groups, channels)}",
+        "",
+        "اضغط على مجموعة لتفعيل/تعطيل السماح بإدارتها:",
+    ]
+    return "\n".join(lines)
+
+
+def get_admin_groups_keyboard(entry):
+    data = load_data()
+    groups = data.get("groups", {})
+    channels = data.get("channels", {})
+    uid = entry.get("id")
+    allowed = entry.get("allowed_groups") or []
+    wildcard = tenant.WILDCARD in allowed
+    rows = [[InlineKeyboardButton(
+        ("✅ " if wildcard else "⬜ ") + "🌐 السماح بكل المجموعات والقنوات",
+        callback_data=f"adm_gall_{uid}",
+    )]]
+    shown = set()
+    for gid, title in groups.items():
+        shown.add(str(gid))
+        mark = "✅" if (wildcard or str(gid) in allowed) else "⬜"
+        rows.append([InlineKeyboardButton(f"{mark} 👥 {title}", callback_data=f"adm_gtog_{uid}_{gid}")])
+    for cid, title in channels.items():
+        if str(cid) in shown:
+            continue
+        mark = "✅" if (wildcard or str(cid) in allowed) else "⬜"
+        rows.append([InlineKeyboardButton(f"{mark} 📡 {title}", callback_data=f"adm_gtog_{uid}_{cid}")])
+    rows.append([InlineKeyboardButton("🔙 رجوع", callback_data=f"adm_view_{uid}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def get_audit_text(page=0):
+    entries = list(reversed(tenant.manager.list_audit(500)))
+    page_size = 5
+    total = len(entries)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    page = max(0, min(int(page or 0), total_pages - 1))
+    chunk = entries[page * page_size:(page + 1) * page_size]
+    lines = [
+        "📜 **سجل تعديلات الإعدادات (للمالك فقط)**",
+        "",
+        f"إجمالي السجلات المحفوظة: {total}",
+        "",
+    ]
+    if not chunk:
+        lines.append("لا توجد تعديلات مسجّلة بعد.")
+    for e in chunk:
+        old = e.get("old")
+        new = e.get("new")
+        def _fmt(v):
+            if isinstance(v, bool):
+                return "مفعّل" if v else "معطّل"
+            if isinstance(v, (list, dict)):
+                return tenant.json.dumps(v, ensure_ascii=False)[:80]
+            return str(v)[:80]
+        lines.append(
+            f"#{e.get('id')} — {e.get('time')}\n"
+            f"👤 {e.get('actor_name')} (`{e.get('actor_id')}`) — 👥 {e.get('group_name')}\n"
+            f"⚙️ {e.get('label') or e.get('field')}: {_fmt(old)} ← {_fmt(new)}"
+        )
+    return "\n".join(lines), page, total_pages
+
+
+def get_audit_keyboard(page, total_pages):
+    rows = []
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"adm_audit_{page - 1}"))
+    if page < total_pages - 1:
+        nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"adm_audit_{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("🔙 رجوع لإدارة المشرفين", callback_data="manage_admins")])
+    return InlineKeyboardMarkup(rows)
+
+
+# ---------- الإذاعة: لقطة محتوى + إعادة استخدام ----------
+def serialize_markup(markup):
+    if markup is None:
+        return None
+    try:
+        if hasattr(markup, "to_dict"):
+            return markup.to_dict()
+        if isinstance(markup, dict):
+            return copy.deepcopy(markup)
+    except Exception:
+        pass
+    return None
+
+
+def deserialize_markup(data):
+    if not data or not isinstance(data, dict):
+        return None
+    rows = []
+    for row in data.get("inline_keyboard", []) or []:
+        new_row = []
+        for b in row:
+            if not isinstance(b, dict):
+                continue
+            text = b.get("text") or "زر"
+            if b.get("url"):
+                new_row.append(InlineKeyboardButton(text, url=b["url"]))
+            elif b.get("callback_data"):
+                new_row.append(InlineKeyboardButton(text, callback_data=b["callback_data"]))
+            else:
+                new_row.append(InlineKeyboardButton(text, url="https://t.me"))
+        if new_row:
+            rows.append(new_row)
+    if not rows:
+        return None
+    try:
+        return InlineKeyboardMarkup(rows)
+    except Exception:
+        return None
+
+
+def snapshot_message_content(msg):
+    """لقطة قابلة للحفظ من محتوى رسالة الإذاعة (بدون حفظ أي ملف على القرص)."""
+    snap = {"kind": "text", "text": None, "caption": None, "file_id": None,
+            "parse_mode": getattr(msg, "parse_mode", None)}
+    if msg is None:
+        return snap
+    photo = getattr(msg, "photo", None)
+    if photo:
+        try:
+            snap["kind"] = "photo"
+            snap["file_id"] = photo[-1].file_id
+            snap["caption"] = getattr(msg, "caption", None)
+            return snap
+        except Exception:
+            pass
+    for attr, kind in (("video", "video"), ("animation", "animation"), ("audio", "audio"),
+                       ("voice", "voice"), ("video_note", "video_note"), ("sticker", "sticker"),
+                       ("document", "document")):
+        obj = getattr(msg, attr, None)
+        if obj is not None:
+            snap["kind"] = kind
+            snap["file_id"] = getattr(obj, "file_id", None)
+            snap["caption"] = getattr(msg, "caption", None)
+            return snap
+    snap["text"] = getattr(msg, "text", None)
+    return snap
+
+
+def get_broadcast_result_keyboard(hist_id):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔁 إذاعة مرة أخرى لنفس المجموعة", callback_data=f"bc_again_same_{hist_id}")],
+        [InlineKeyboardButton("🏘️ إذاعة لمجموعة أخرى", callback_data=f"bc_again_group_{hist_id}")],
+        [InlineKeyboardButton("📢 إذاعة لقناة أخرى", callback_data=f"bc_again_channel_{hist_id}")],
+        [InlineKeyboardButton("✏️ تعديل الرسالة وإعادة إرسالها", callback_data=f"bc_edit_{hist_id}")],
+        [InlineKeyboardButton("🔙 العودة إلى قائمة الإذاعة", callback_data="bc_start")],
+    ])
+
+
+async def _send_snapshot_to_target(context, target_id, hist, markup_obj):
+    """إعادة إرسال محتوى إذاعة محفوظة إلى وجهة واحدة."""
+    source_chat = hist.get("source_chat_id")
+    source_msg = hist.get("source_message_id")
+    if source_chat is not None and source_msg is not None:
+        try:
+            await context.bot.copy_message(
+                chat_id=int(target_id), from_chat_id=int(source_chat),
+                message_id=int(source_msg), reply_markup=markup_obj,
+            )
+            return "ok"
+        except Exception:
+            pass
+    content = hist.get("content") or {}
+    kind = content.get("kind") or "text"
+    try:
+        if kind == "photo":
+            await context.bot.send_photo(chat_id=int(target_id), photo=content.get("file_id"),
+                                         caption=content.get("caption") or "", reply_markup=markup_obj)
+        elif kind == "video":
+            await context.bot.send_video(chat_id=int(target_id), video=content.get("file_id"),
+                                         caption=content.get("caption") or "", reply_markup=markup_obj)
+        elif kind == "animation":
+            await context.bot.send_animation(chat_id=int(target_id), animation=content.get("file_id"),
+                                             caption=content.get("caption") or "", reply_markup=markup_obj)
+        elif kind == "document":
+            await context.bot.send_document(chat_id=int(target_id), document=content.get("file_id"),
+                                            caption=content.get("caption") or "", reply_markup=markup_obj)
+        elif kind == "audio":
+            await context.bot.send_audio(chat_id=int(target_id), audio=content.get("file_id"),
+                                         caption=content.get("caption") or "", reply_markup=markup_obj)
+        elif kind == "voice":
+            await context.bot.send_voice(chat_id=int(target_id), voice=content.get("file_id"),
+                                         caption=content.get("caption") or "", reply_markup=markup_obj)
+        elif kind == "sticker":
+            await context.bot.send_sticker(chat_id=int(target_id), sticker=content.get("file_id"),
+                                           reply_markup=markup_obj)
+        elif kind == "video_note":
+            await context.bot.send_video_note(chat_id=int(target_id), video_note=content.get("file_id"),
+                                              reply_markup=markup_obj)
+        else:
+            await context.bot.send_message(chat_id=int(target_id), text=content.get("text") or "",
+                                           reply_markup=markup_obj)
+        return "ok"
+    except Exception as exc:
+        return _classify_send_error(exc)
+
+
+async def reuse_broadcast(context, user_id, hist_id, target_ids, status_msg, target_desc,
+                          actor_name="", actor_username=""):
+    """يعيد استخدام محتوى إذاعة محفوظة ويسجّل النتيجة في السجل."""
+    hist = tenant.manager.get_broadcast(hist_id)
+    if not hist:
+        await safe_edit_text(status_msg, "❌ لم يتم العثور على الإذاعة الأصلية.", reply_markup=get_back_keyboard())
+        return
+    markup_obj = deserialize_markup(hist.get("markup"))
+    await status_msg.edit_text("⏳ جاري إعادة الإذاعة...")
+    findings = []
+    for t in target_ids:
+        status = await _send_snapshot_to_target(context, t, hist, markup_obj)
+        findings.append((str(t), status))
+    sent = sum(1 for _, s in findings if s == "ok")
+    failed = len(findings) - sent
+    actor_name = actor_name or _LAST_BROADCAST_ACTOR.get("name") or f"مشرف {user_id}"
+    new_hist = tenant.manager.save_broadcast({
+        "actor_id": int(user_id), "actor_name": actor_name,
+        "actor_username": actor_username or _LAST_BROADCAST_ACTOR.get("username", ""),
+        "type": hist.get("type"), "target_desc": target_desc,
+        "target_ids": [str(t) for t in target_ids],
+        "pin": False, "source_chat_id": hist.get("source_chat_id"),
+        "source_message_id": hist.get("source_message_id"),
+        "content": hist.get("content"), "markup": hist.get("markup"),
+        "sent": sent, "failed": failed, "total": len(findings),
+        "results": [{"target": t, "status": s} for t, s in findings],
+        "reused_from": hist.get("id"),
+    })
+    report = (
+        f"✅ تمت إعادة الإذاعة!\n- 🎯 الهدف: {target_desc}\n"
+        f"- نجاح: {sent}\n- فشل: {failed}\n- 🆔 رقم العملية: {new_hist.get('id')}"
+    )
+    await status_msg.edit_text(report, reply_markup=get_broadcast_result_keyboard(new_hist.get("id")))
+
+
+_LAST_BROADCAST_ACTOR = {}
+_LAST_ACTOR_NAMES = {}
+
+
 async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user_id = query.from_user.id
@@ -3067,8 +3749,16 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         bot_data = load_data()
         cfg = ensure_group_cfg(bot_data, chat_id)
+        old_until = cfg["silent_mode"].get("until_timestamp", 0)
         cfg["silent_mode"]["until_timestamp"] = 0
         save_data(bot_data)
+        _, actor_name, actor_username = _actor_from_query(query)
+        await record_group_audit(
+            context, user_id, actor_name, actor_username, chat_id,
+            {"silent_mode": {"until_timestamp": old_until}},
+            {"silent_mode": {"until_timestamp": 0}},
+            change_type="silent_cancel",
+        )
         try:
             await query.message.edit_text("✅ تم إلغاء الوضع الصامت، يمكن للأعضاء الكتابة الآن.")
         except Exception:
@@ -3089,18 +3779,238 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # أي ضغطة زر تُلغي أي انتظار نص سابق (الأزرار التي تحتاج نصاً تعيد ضبط الحالة بنفسها بعد ذلك)
     WAITING_STATES[user_id] = None
     moderation.clear_pending(user_id)
+    content_guard.clear_pending(user_id)
 
-    # ⛔ زر «الكلمات المحظورة» القديم → لوحة الكلمات المحظورة الجديدة (مركز الإدارة الكامل)
-    if action == "manage_words":
-        await moderation.open_dashboard(query.message)
-        return
-    # أزرار قديمة متبقية من رسائل سابقة: توجيهها إلى اللوحة الجديدة بدل النظام القديم
-    if action in ("add_word", "clear_words"):
-        await moderation.open_dashboard(query.message)
+    # ---------- فرض صلاحيات RBAC على كل إجراء ----------
+    required_perm = _permission_for_action(action)
+    if required_perm and not has_bot_permission(user_id, required_perm):
+        await safe_edit_text(
+            query.message,
+            "⛔ **لا تملك الصلاحية المطلوبة لهذا الإجراء.**\n\n"
+            "تواصل مع المشرف الرئيسي لمنحك الصلاحية المناسبة.",
+            reply_markup=get_back_keyboard()
+        )
         return
 
     bot_data = load_data()
     is_main = is_main_admin(user_id)
+
+    # ---------- 👥 إدارة المشرفين (للمشرف الرئيسي فقط) ----------
+    if action == "manage_admins" or action.startswith("adm_"):
+        if not is_main:
+            await safe_edit_text(query.message, "⛔ إدارة المشرفين متاحة للمشرف الرئيسي فقط.", reply_markup=get_back_keyboard())
+            return
+        if action == "manage_admins":
+            await query.message.edit_text(get_admin_management_text(), parse_mode='Markdown',
+                                          reply_markup=get_admin_management_keyboard())
+        elif action.startswith("adm_view_"):
+            uid = action.replace("adm_view_", "")
+            entry = tenant.manager.get_admin(uid)
+            if not entry:
+                await safe_edit_text(query.message, "❌ المشرف غير موجود.", reply_markup=get_admin_management_keyboard())
+            else:
+                await query.message.edit_text(get_admin_view_text(entry), parse_mode='Markdown',
+                                              reply_markup=get_admin_view_keyboard(entry))
+        elif action.startswith("adm_perm_"):
+            uid = action.replace("adm_perm_", "")
+            entry = tenant.manager.get_admin(uid)
+            if not entry:
+                await safe_edit_text(query.message, "❌ المشرف غير موجود.", reply_markup=get_admin_management_keyboard())
+            elif entry.get("role") == tenant.ROLE_OWNER:
+                await safe_edit_text(query.message, "👑 صلاحيات المشرف الرئيسي محمية ولا يمكن تعديلها.",
+                                     reply_markup=get_admin_view_keyboard(entry))
+            else:
+                await query.message.edit_text(get_admin_permissions_text(entry), parse_mode='Markdown',
+                                              reply_markup=get_admin_permissions_keyboard(entry))
+        elif action.startswith("adm_role_"):
+            m2 = re.match(r"^adm_role_(\d+)_(admin|moderator)$", action)
+            entry = tenant.manager.get_admin(m2.group(1)) if m2 else None
+            if m2 and entry:
+                before_entry = entry
+                _, actor_name, actor_username = _actor_from_query(query)
+                _, rbac_status = tenant.manager.set_role(int(m2.group(1)), m2.group(2), bot_data)
+                if rbac_status == "ok":
+                    save_data(bot_data)
+                    entry = tenant.manager.get_admin(int(m2.group(1)))
+                    await record_admin_audit(context, user_id, actor_name, actor_username,
+                                             int(m2.group(1)), before_entry, entry,
+                                             change_type="rbac_role")
+            await safe_edit_text(query.message, get_admin_permissions_text(entry) if entry else "❌ المشرف غير موجود.",
+                                 reply_markup=get_admin_permissions_keyboard(entry) if entry else get_admin_management_keyboard())
+        elif action.startswith("adm_toggle_"):
+            m2 = re.match(r"^adm_toggle_(\d+)_([a-z_]+)$", action)
+            entry = tenant.manager.get_admin(m2.group(1)) if m2 else None
+            if m2 and entry and m2.group(2) in tenant.PERMISSIONS:
+                before_entry = entry
+                _, actor_name, actor_username = _actor_from_query(query)
+                _, rbac_status = tenant.manager.toggle_permission(int(m2.group(1)), m2.group(2), bot_data)
+                if rbac_status == "ok":
+                    save_data(bot_data)
+                    entry = tenant.manager.get_admin(int(m2.group(1)))
+                    await record_admin_audit(context, user_id, actor_name, actor_username,
+                                             int(m2.group(1)), before_entry, entry,
+                                             change_type="rbac_permission")
+            await safe_edit_text(query.message, get_admin_permissions_text(entry) if entry else "❌ المشرف غير موجود.",
+                                 reply_markup=get_admin_permissions_keyboard(entry) if entry else get_admin_management_keyboard())
+        elif action.startswith("adm_groups_"):
+            uid = action.replace("adm_groups_", "")
+            entry = tenant.manager.get_admin(uid)
+            if not entry:
+                await safe_edit_text(query.message, "❌ المشرف غير موجود.", reply_markup=get_admin_management_keyboard())
+            elif entry.get("role") == tenant.ROLE_OWNER:
+                await safe_edit_text(query.message, "👑 المالك يملك الوصول إلى كل المجموعات تلقائياً.",
+                                     reply_markup=get_admin_view_keyboard(entry))
+            else:
+                await query.message.edit_text(get_admin_groups_text(entry), parse_mode='Markdown',
+                                              reply_markup=get_admin_groups_keyboard(entry))
+        elif action.startswith("adm_gall_"):
+            uid = action.replace("adm_gall_", "")
+            entry = tenant.manager.get_admin(uid)
+            if entry and entry.get("role") != tenant.ROLE_OWNER:
+                before_entry = entry
+                _, actor_name, actor_username = _actor_from_query(query)
+                currently_all = tenant.WILDCARD in (entry.get("allowed_groups") or [])
+                _, rbac_status = tenant.manager.set_all_groups(int(uid), not currently_all, bot_data)
+                if rbac_status == "ok":
+                    save_data(bot_data)
+                    entry = tenant.manager.get_admin(uid)
+                    await record_admin_audit(context, user_id, actor_name, actor_username,
+                                             int(uid), before_entry, entry,
+                                             change_type="rbac_groups")
+            await safe_edit_text(query.message, get_admin_groups_text(entry) if entry else "❌ المشرف غير موجود.",
+                                 reply_markup=get_admin_groups_keyboard(entry) if entry else get_admin_management_keyboard())
+        elif action.startswith("adm_gtog_"):
+            m2 = re.match(r"^adm_gtog_(\d+)_(-?\d+)$", action)
+            entry = tenant.manager.get_admin(m2.group(1)) if m2 else None
+            if m2 and entry and entry.get("role") != tenant.ROLE_OWNER:
+                before_entry = entry
+                _, actor_name, actor_username = _actor_from_query(query)
+                _, rbac_status = tenant.manager.toggle_allowed_group(int(m2.group(1)), m2.group(2), bot_data)
+                if rbac_status == "ok":
+                    save_data(bot_data)
+                    entry = tenant.manager.get_admin(int(m2.group(1)))
+                    await record_admin_audit(context, user_id, actor_name, actor_username,
+                                             int(m2.group(1)), before_entry, entry,
+                                             change_type="rbac_groups")
+            await safe_edit_text(query.message, get_admin_groups_text(entry) if entry else "❌ المشرف غير موجود.",
+                                 reply_markup=get_admin_groups_keyboard(entry) if entry else get_admin_management_keyboard())
+        elif action.startswith("adm_del_yes_"):
+            uid = action.replace("adm_del_yes_", "")
+            before_entry = tenant.manager.get_admin(uid)
+            _, actor_name, actor_username = _actor_from_query(query)
+            ok, status = tenant.manager.remove_admin(int(uid) if str(uid).lstrip('-').isdigit() else uid, bot_data)
+            if ok:
+                save_data(bot_data)
+                if str(uid).lstrip('-').isdigit():
+                    await record_admin_audit(context, user_id, actor_name, actor_username,
+                                             int(uid), before_entry, None, change_type="rbac_delete")
+                await query.message.edit_text(
+                    f"✅ تم حذف المشرف `{uid}` وإلغاء صلاحياته الإدارية.\nلم تُحذف أي بيانات مجموعات أو إعدادات.",
+                    parse_mode='Markdown', reply_markup=get_admin_management_keyboard()
+                )
+            else:
+                reason = "المشرف الرئيسي محمي ولا يمكن حذفه." if status == "owner_protected" else "المشرف غير موجود."
+                await safe_edit_text(query.message, f"⚠️ {reason}", reply_markup=get_admin_management_keyboard())
+        elif action.startswith("adm_del_"):
+            uid = action.replace("adm_del_", "")
+            entry = tenant.manager.get_admin(uid)
+            if not entry:
+                await safe_edit_text(query.message, "❌ المشرف غير موجود.", reply_markup=get_admin_management_keyboard())
+            elif entry.get("role") == tenant.ROLE_OWNER:
+                await safe_edit_text(query.message, "👑 المشرف الرئيسي محمي ولا يمكن حذفه.", reply_markup=get_admin_view_keyboard(entry))
+            else:
+                kb = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("✅ نعم، احذف المشرف", callback_data=f"adm_del_yes_{uid}")],
+                    [InlineKeyboardButton("❌ تراجع", callback_data=f"adm_view_{uid}")],
+                ])
+                await query.message.edit_text(
+                    f"⚠️ **تأكيد حذف المشرف**\n\nالاسم: {escape_markdown(entry.get('name') or '')}\nID: `{uid}`\n\n"
+                    "سيتم إلغاء صلاحياته الإدارية في البوت دون حذف بيانات المجموعات أو إعداداتها. هل أنت متأكد؟",
+                    parse_mode='Markdown', reply_markup=kb
+                )
+        elif action.startswith("adm_audit_"):
+            try:
+                page = int(action.replace("adm_audit_", ""))
+            except ValueError:
+                page = 0
+            text, page, total_pages = get_audit_text(page)
+            await query.message.edit_text(text, parse_mode='Markdown', reply_markup=get_audit_keyboard(page, total_pages))
+        return
+
+    # ---------- 🔁 إعادة استخدام الإذاعة (الأزرار التي تظهر بعد الإرسال) ----------
+    if action.startswith("bc_again_") or action.startswith("bc_edit_"):
+        actor_id, actor_name, actor_username = _actor_from_query(query)
+        _LAST_BROADCAST_ACTOR.clear()
+        _LAST_BROADCAST_ACTOR.update({"id": actor_id, "name": actor_name, "username": actor_username})
+        if action.startswith("bc_again_same_"):
+            hid = action.replace("bc_again_same_", "")
+            hist = tenant.manager.get_broadcast(hid)
+            if not hist:
+                await safe_edit_text(query.message, "❌ لم يتم العثور على الإذاعة.", reply_markup=get_back_keyboard("bc_start"))
+                return
+            allowed_targets = []
+            for t in hist.get("target_ids", []):
+                if await can_manage_group(context, user_id, t, permission="broadcast"):
+                    allowed_targets.append(t)
+            if not allowed_targets:
+                await safe_edit_text(query.message, NO_PERMISSION_TEXT, reply_markup=get_back_keyboard("bc_start"))
+                return
+            await reuse_broadcast(context, user_id, hid, allowed_targets, query.message,
+                                  hist.get("target_desc") or "نفس الهدف", actor_name, actor_username)
+        elif action.startswith("bc_again_group_"):
+            hid = action.replace("bc_again_group_", "")
+            groups = await filter_manageable(context, user_id, bot_data.get("groups", {}))
+            if not groups:
+                await safe_edit_text(query.message, "❌ لا توجد مجموعات تملك صلاحية الإذاعة إليها.", reply_markup=get_back_keyboard("bc_start"))
+                return
+            rows = [[InlineKeyboardButton(f"👥 {title}", callback_data=f"bc_again_pick_{hid}_{gid}")] for gid, title in groups.items()]
+            rows.append([InlineKeyboardButton("🔙 رجوع", callback_data=f"bc_again_same_{hid}")])
+            await query.message.edit_text("🏘️ **اختر المجموعة الجديدة للإذاعة:**\n\nسيُعاد استخدام نفس محتوى الإذاعة الأصلية.",
+                                          parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(rows))
+        elif action.startswith("bc_again_channel_"):
+            hid = action.replace("bc_again_channel_", "")
+            channels = await filter_manageable(context, user_id, bot_data.get("channels", {}))
+            if not channels:
+                await safe_edit_text(query.message, "❌ لا توجد قنوات تملك صلاحية الإذاعة إليها.", reply_markup=get_back_keyboard("bc_start"))
+                return
+            rows = [[InlineKeyboardButton(f"📡 {title}", callback_data=f"bc_again_pick_{hid}_{cid}")] for cid, title in channels.items()]
+            rows.append([InlineKeyboardButton("🔙 رجوع", callback_data=f"bc_again_same_{hid}")])
+            await query.message.edit_text("📢 **اختر القناة الجديدة للإذاعة:**\n\nسيُعاد استخدام نفس محتوى الإذاعة الأصلية.",
+                                          parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(rows))
+        elif action.startswith("bc_again_pick_"):
+            m2 = re.match(r"^bc_again_pick_(\d+)_(-?\d+)$", action)
+            if not m2:
+                await safe_edit_text(query.message, "❌ طلب غير صالح.", reply_markup=get_back_keyboard("bc_start"))
+                return
+            hid, target_id = m2.group(1), m2.group(2)
+            name = bot_data.get("groups", {}).get(target_id) or bot_data.get("channels", {}).get(target_id)
+            if not name:
+                await safe_edit_text(query.message, "❌ الهدف غير مسجّل.", reply_markup=get_back_keyboard("bc_start"))
+                return
+            if not await can_manage_group(context, user_id, target_id, permission="broadcast"):
+                await safe_edit_text(query.message, NO_PERMISSION_TEXT, reply_markup=get_back_keyboard("bc_start"))
+                return
+            await reuse_broadcast(context, user_id, hid, [target_id], query.message, f"🎯 {name}", actor_name, actor_username)
+        elif action.startswith("bc_edit_"):
+            hid = action.replace("bc_edit_", "")
+            hist = tenant.manager.get_broadcast(hid)
+            if not hist:
+                await safe_edit_text(query.message, "❌ لم يتم العثور على الإذاعة.", reply_markup=get_back_keyboard("bc_start"))
+                return
+            allowed_targets = []
+            for t in hist.get("target_ids", []):
+                if await can_manage_group(context, user_id, t, permission="broadcast"):
+                    allowed_targets.append(t)
+            if not allowed_targets:
+                await safe_edit_text(query.message, NO_PERMISSION_TEXT, reply_markup=get_back_keyboard("bc_start"))
+                return
+            WAITING_STATES[user_id] = f"bc_edit_{hid}"
+            await query.message.edit_text(
+                "✏️ **أرسل الآن الرسالة الجديدة (نصاً أو صورة/فيديو/ملفاً) وسيتم إرسالها إلى نفس الوجهات:**\n"
+                f"- 🎯 {escape_markdown(hist.get('target_desc') or '')}",
+                parse_mode='Markdown', reply_markup=get_back_keyboard("bc_start")
+            )
+        return
 
     # ---------- إعدادات خاصة بكل مجموعة: اختيار المجموعة أولاً ثم فحص الصلاحية على كل إجراء ----------
     if is_scoped_action(action):
@@ -3122,6 +4032,13 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         cfg = ensure_group_cfg(bot_data, gid_ctx)
         CURRENT_GROUP[user_id] = gid_ctx
+        # لوحة حماية المحتوى الإباحي/العنيف: تعمل بنطاق المجموعة المختارة (G<id>|cg_...)
+        if action.startswith("cg_"):
+            if not has_bot_permission(user_id, "manage_content_guard"):
+                await safe_edit_text(query.message, "⛔ لا تملك صلاحية إدارة حماية المحتوى.", reply_markup=get_back_keyboard())
+                return
+            await content_guard.callback(update, context)
+            return
         await scoped_action_handler(query, context, user_id, action, gid_ctx, bot_data, cfg, is_main)
         return
 
@@ -3289,9 +4206,12 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
             allowed = await allowed_group_ids(context, user_id, bot_data)
             await query.message.edit_text("❌ لا يوجد إعداد لهذه المجموعة.", reply_markup=get_force_sub_list_keyboard(bot_data, allowed))
             return
+        before_fs = copy.deepcopy(cfg)
         cfg["enabled"] = not cfg.get("enabled", False)
         cfg["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
         save_data(bot_data)
+        _, actor_name, actor_username = _actor_from_query(query)
+        await record_force_sub_audit(context, user_id, actor_name, actor_username, gid, before_fs, cfg)
         await safe_edit_text(
             query.message,
             format_force_sub_info(gid, cfg, bot_data.get("groups", {})),
@@ -3306,9 +4226,12 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
             allowed = await allowed_group_ids(context, user_id, bot_data)
             await query.message.edit_text("❌ لا يوجد إعداد لهذه المجموعة.", reply_markup=get_force_sub_list_keyboard(bot_data, allowed))
             return
+        before_fs = copy.deepcopy(cfg)
         cfg["enabled"] = False
         cfg["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
         save_data(bot_data)
+        _, actor_name, actor_username = _actor_from_query(query)
+        await record_force_sub_audit(context, user_id, actor_name, actor_username, gid, before_fs, cfg)
         await safe_edit_text(
             query.message,
             "✅ تم إلغاء الاشتراك الإجباري لهذه المجموعة.\n\n" + format_force_sub_info(gid, cfg, bot_data.get("groups", {})),
@@ -3330,8 +4253,12 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif action.startswith("fs_delete_confirm_"):
         gid = action.replace("fs_delete_confirm_", "")
+        before_fs = copy.deepcopy(bot_data.get("force_sub_groups", {}).get(gid))
         bot_data.get("force_sub_groups", {}).pop(gid, None)
         save_data(bot_data)
+        _, actor_name, actor_username = _actor_from_query(query)
+        await record_force_sub_audit(context, user_id, actor_name, actor_username, gid, before_fs, None,
+                                     change_type="force_sub_delete")
         allowed = await allowed_group_ids(context, user_id, bot_data)
         await query.message.edit_text("✅ تم حذف إعداد الاشتراك الإجباري لهذه المجموعة.", reply_markup=get_force_sub_list_keyboard(bot_data, allowed))
 
@@ -3604,16 +4531,89 @@ async def execute_broadcast(context: ContextTypes.DEFAULT_TYPE, user_id: int, st
             if len(pin_failed_ids) > 10:
                 report += f"\n… و {len(pin_failed_ids) - 10} أخرى"
 
-    await status_msg.edit_text(report, reply_markup=get_back_keyboard())
+    hist = None
+    try:
+        hist = tenant.manager.save_broadcast({
+            "actor_id": int(user_id),
+            "actor_name": data_bc.get("actor_name") or f"مشرف {user_id}",
+            "actor_username": data_bc.get("actor_username") or "",
+            "type": bc_type,
+            "target_desc": target_desc,
+            "target_ids": [str(t) for t in targets],
+            "pin": bool(pin),
+            "source_chat_id": int(user_id),
+            "source_message_id": getattr(msg_to_copy, "message_id", None),
+            "content": snapshot_message_content(msg_to_copy),
+            "markup": serialize_markup(reply_markup),
+            "sent": sent,
+            "failed": len(failed_ids),
+            "total": len(results),
+            "pinned": sum(1 for _, r, p in results if p == "pinned"),
+            "results": [{"target": str(t), "status": r, "pin": p} for t, r, p in results],
+            "removed_dead": removed_count,
+        })
+    except Exception:
+        logging.exception("تعذّر حفظ سجل الإذاعة")
+
+    if hist:
+        report += f"\n- 🆔 رقم العملية: {hist.get('id')}"
+        await status_msg.edit_text(report, reply_markup=get_broadcast_result_keyboard(hist.get("id")))
+    else:
+        await status_msg.edit_text(report, reply_markup=get_back_keyboard())
 
 
 # === 7. معالجة الرسائل الخاصة بأدمن البوت ===
 # حالات الانتظار التي لا ترتبط بمجموعة محددة (إذاعة، إضافة مشرف، ربط قناة...)
-UNSCOPED_STATE_PREFIXES = ("bc_msg_", "fs_forward_channel_")
+UNSCOPED_STATE_PREFIXES = ("bc_msg_", "bc_edit_", "fs_forward_channel_")
 UNSCOPED_STATES = {"wait_for_btn_format", "add_admin", "ask_buttons", "ask_send_choice"}
 
 
 async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    غلاف حول المعالج الأصلي: يراقب تغييرات إعدادات المجموعة الناتجة عن الإدخال النصي
+    ويسجّلها في سجل التعديلات ويرسل إشعاراً للمشرف الرئيسي.
+    """
+    if not update.message:
+        return
+    user_id = update.message.from_user.id
+    snapshot = None
+    actor = None
+    try:
+        if is_bot_admin(user_id):
+            state = WAITING_STATES.get(user_id)
+            gid = CURRENT_GROUP.get(user_id) if state else None
+            is_scoped_state = bool(state) and gid and not (
+                state.startswith(UNSCOPED_STATE_PREFIXES) or state in UNSCOPED_STATES
+            )
+            if is_scoped_state:
+                data_before = load_data()
+                cfg_before = ensure_group_cfg(data_before, gid)
+                snapshot = (gid, copy.deepcopy(cfg_before), data_before)
+                actor = _actor_from_message(update.message)
+    except Exception:
+        snapshot = None
+    try:
+        return await _handle_private_message_impl(update, context)
+    finally:
+        if snapshot:
+            try:
+                gid, before, _ = snapshot
+                data_after = load_data()
+                after = ensure_group_cfg(data_after, gid)
+                changes = tenant.diff_group_configs(before, after)
+                if changes:
+                    _, actor_name, actor_username = actor or (user_id, f"مشرف {user_id}", "")
+                    gname = data_after.get("groups", {}).get(str(gid)) or data_after.get("channels", {}).get(str(gid)) or f"#{gid}"
+                    entries = tenant.manager.record_audit(
+                        user_id, actor_name, gid, gname, changes,
+                        change_type="group_settings_input", extra={"actor_username": actor_username},
+                    )
+                    await notify_owners_audit(context, entries)
+            except Exception:
+                logging.exception("تعذّر تسجيل/إشعار تغيير إعدادات المجموعة عبر الإدخال النصي")
+
+
+async def _handle_private_message_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
     user_id = update.message.from_user.id
@@ -3627,6 +4627,11 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
     if await content_guard.handle_private_input(update, context):
         return
 
+    # حماية مدخلات مركز الكلمات المحظورة بصلاحية RBAC (إضافة/تعديل/حذف الكلمات)
+    if moderation.has_pending(user_id) and not has_bot_permission(user_id, "manage_filters"):
+        moderation.clear_pending(user_id)
+        await safe_reply_text(update.message, "⛔ لا تملك صلاحية إدارة الكلمات المحظورة والفلاتر.", reply_markup=get_back_keyboard())
+        return
     # إدخال نصي خاص بلوحة الكلمات المحظورة الجديدة (إضافة/تعديل/بحث/إعدادات)
     if await moderation.handle_private_input(update, context):
         return
@@ -3657,6 +4662,10 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
 
     if state.startswith("bc_msg_"):
         bc_type = state.replace("bc_msg_", "")
+        if not has_bot_permission(user_id, "broadcast"):
+            WAITING_STATES[user_id] = None
+            await safe_reply_text(update.message, "⛔ لا تملك صلاحية الإذاعة.", reply_markup=get_back_keyboard())
+            return
         targets, desc = await resolve_broadcast_targets(context, user_id, bc_type, bot_data)
         if desc is None:
             WAITING_STATES[user_id] = None
@@ -3666,13 +4675,64 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             WAITING_STATES[user_id] = None
             await update.message.reply_text("❌ لا توجد وجهات متاحة لهذه الإذاعة.", reply_markup=get_back_keyboard())
             return
+        _, actor_name, actor_username = _actor_from_message(update.message)
         TEMP_BROADCAST[user_id] = {
             "type": bc_type,
             "msg": update.message,
-            "target_desc": desc
+            "target_desc": desc,
+            "actor_name": actor_name,
+            "actor_username": actor_username,
         }
         WAITING_STATES[user_id] = "ask_buttons"
         await update.message.reply_text("🔗 **هل ترغب بإضافة أزرار روابط للمنشور؟**", reply_markup=get_buttons_decision_keyboard())
+
+    elif state.startswith("bc_edit_"):
+        # ✏️ تعديل الرسالة وإعادة إرسالها: المحتوى الجديد يُرسل لنفس وجهات الإذاعة الأصلية
+        hid = state.replace("bc_edit_", "")
+        WAITING_STATES[user_id] = None
+        if not has_bot_permission(user_id, "broadcast"):
+            await safe_reply_text(update.message, "⛔ لا تملك صلاحية الإذاعة.", reply_markup=get_back_keyboard())
+            return
+        hist = tenant.manager.get_broadcast(hid)
+        if not hist:
+            await update.message.reply_text("❌ لم يتم العثور على الإذاعة الأصلية.", reply_markup=get_back_keyboard("bc_start"))
+            return
+        allowed_targets = []
+        for t in hist.get("target_ids", []):
+            if await can_manage_group(context, user_id, t, permission="broadcast"):
+                allowed_targets.append(t)
+        if not allowed_targets:
+            await safe_reply_text(update.message, NO_PERMISSION_TEXT, reply_markup=get_back_keyboard("bc_start"))
+            return
+        _, actor_name, actor_username = _actor_from_message(update.message)
+        _LAST_BROADCAST_ACTOR.clear()
+        _LAST_BROADCAST_ACTOR.update({"id": user_id, "name": actor_name, "username": actor_username})
+        markup_obj = deserialize_markup(hist.get("markup"))
+        findings = []
+        for t in allowed_targets:
+            try:
+                await update.message.copy(chat_id=int(t), reply_markup=markup_obj)
+                findings.append((str(t), "ok"))
+            except Exception as exc:
+                findings.append((str(t), _classify_send_error(exc)))
+        sent = sum(1 for _, s in findings if s == "ok")
+        failed = len(findings) - sent
+        new_hist = tenant.manager.save_broadcast({
+            "actor_id": int(user_id), "actor_name": actor_name, "actor_username": actor_username,
+            "type": hist.get("type"), "target_desc": hist.get("target_desc"),
+            "target_ids": [str(t) for t in allowed_targets],
+            "pin": False, "source_chat_id": int(user_id),
+            "source_message_id": getattr(update.message, "message_id", None),
+            "content": snapshot_message_content(update.message), "markup": hist.get("markup"),
+            "sent": sent, "failed": failed, "total": len(findings),
+            "results": [{"target": t, "status": s} for t, s in findings],
+            "edited_from": hist.get("id"),
+        })
+        await update.message.reply_text(
+            f"✅ تم إرسال الرسالة المعدّلة!\n- 🎯 الهدف: {hist.get('target_desc') or ''}\n"
+            f"- نجاح: {sent}\n- فشل: {failed}\n- 🆔 رقم العملية: {new_hist.get('id')}",
+            reply_markup=get_broadcast_result_keyboard(new_hist.get("id"))
+        )
 
     elif state == "wait_for_btn_format":
         btn_markup = parse_button_markup(update.message.text or "")
@@ -3707,15 +4767,34 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             await update.message.reply_text("⛔ إضافة المشرفين متاحة للمشرف الرئيسي فقط.", reply_markup=get_back_keyboard())
             return
         try:
-            new_id = int(update.message.text.strip())
-            if new_id not in bot_data["admins"]:
-                bot_data["admins"].append(new_id)
-                save_data(bot_data)
-                await update.message.reply_text(f"✅ تم إضافة المشرف `{new_id}`!", parse_mode='Markdown', reply_markup=get_back_keyboard())
+            raw_add = update.message.text.strip()
+            add_match = re.match(r"^(\d+)(?:\s+(.+))?$", raw_add)
+            if not add_match:
+                raise ValueError("invalid")
+            new_id = int(add_match.group(1))
+            new_name = (add_match.group(2) or "").strip() or None
+            if not tenant.manager.is_admin(new_id):
+                _, actor_name, actor_username = _actor_from_message(update.message)
+                entry, status = tenant.manager.add_admin(
+                    new_id, name=new_name or f"مشرف {new_id}", role=tenant.ROLE_ADMIN,
+                    permissions=list(tenant.ROLE_DEFAULT_PERMISSIONS[tenant.ROLE_ADMIN]),
+                    allowed_groups=[], added_by=user_id, bot_data=bot_data,
+                )
+                if status == "ok":
+                    save_data(bot_data)
+                    await record_admin_audit(context, user_id, actor_name, actor_username,
+                                             new_id, None, entry, change_type="rbac_add")
+                    await update.message.reply_text(
+                        f"✅ تم إضافة المشرف `{new_id}`!\n\n"
+                        "يمكنك الآن تحديد صلاحياته والمجموعات المسموح له بإدارتها من زر «👥 إدارة المشرفين».",
+                        parse_mode='Markdown', reply_markup=get_admin_view_keyboard(entry)
+                    )
+                else:
+                    await update.message.reply_text("⚠️ تعذّرت إضافة المشرف.", reply_markup=get_back_keyboard())
             else:
                 await update.message.reply_text("⚠️ هذا المستخدم مشرف بالفعل.", reply_markup=get_back_keyboard())
         except ValueError:
-            await update.message.reply_text("❌ يرجى إرسال أرقام الـ ID فقط.", reply_markup=get_back_keyboard())
+            await update.message.reply_text("❌ يرجى إرسال أرقام الـ ID فقط (ويمكن إضافة الاسم بعده).", reply_markup=get_back_keyboard())
 
     elif state == "add_word":
         WAITING_STATES[user_id] = None
@@ -3919,6 +4998,9 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             await safe_reply_text(update.message, NO_PERMISSION_TEXT, reply_markup=get_back_keyboard("manage_force_sub"))
             return
 
+        before_fs = copy.deepcopy(bot_data.get("force_sub_groups", {}).get(gid))
+        fs_actor_id, fs_actor_name, fs_actor_username = _actor_from_message(update.message)
+
         # نغلّف الخطوة بالكامل بمعالجة أخطاء شاملة حتى لا يحدث "عدم رد" صامت من البوت
         # مهما كان سبب أي عطل غير متوقع (مشاكل شبكة، صلاحيات، تنسيق النص...الخ).
         try:
@@ -3978,6 +5060,8 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             # القناة التي تأكدنا أن البوت مشرف فيها تُسجَّل أيضاً ضمن وجهات «إذاعة للقنوات»
             bot_data.setdefault("channels", {})[str(channel_chat.id)] = channel_chat.title or "قناة بدون اسم"
             save_data(bot_data)
+            await record_force_sub_audit(context, fs_actor_id or user_id, fs_actor_name, fs_actor_username,
+                                         gid, before_fs, fs_groups[gid], change_type="force_sub_channel")
 
             await safe_reply_text(
                 update.message,
@@ -4600,6 +5684,14 @@ async def group_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
         is_violating = True
         reason = "رابط ممنوع"
 
+    # قائمة الكلمات المحظورة الخاصة بهذه المجموعة (مستقلة عن بقية المجموعات)
+    for word in cfg.get("words", []) or []:
+        w = str(word or "").strip().lower()
+        if w and w in text_lower:
+            is_violating = True
+            reason = "كلمة محظورة"
+            break
+
     if not is_violating:
         for link in forbidden_links:
             if link and link in text_lower:
@@ -4637,6 +5729,13 @@ async def main():
     # ترحيل آمن لإعدادات المجموعات (نسخة احتياطية تلقائية ثم حفظ البيانات المُرحَّلة)
     migrate_on_startup()
 
+    # تهيئة نظام الصلاحيات (RBAC): ترحيل المشرفين الحاليين إلى أدوار دون حذف أي بيانات
+    try:
+        tenant.manager.ensure_initialized(load_data(), INITIAL_ADMINS)
+        logging.info("تمت تهيئة نظام صلاحيات المشرفين (RBAC) بنجاح")
+    except Exception:
+        logging.exception("تعذّر تهيئة نظام صلاحيات المشرفين")
+
     # تهيئة نظام الكلمات المحظورة (قاعدة مستقلة moderation_data.json + استيراد القوائم الأولية)
     try:
         moderation.configure(load_data, save_data)
@@ -4648,7 +5747,12 @@ async def main():
 
     # تهيئة نظام حماية المحتوى الإباحي/العنيف (قاعدة مستقلة content_guard_data.json)
     try:
-        content_guard.configure(load_data)
+        content_guard.configure(
+            load_data,
+            authorize=content_guard_authorize,
+            is_admin_check=is_bot_admin,
+            has_permission=has_bot_permission,
+        )
         logging.info("تم تهيئة حماية المحتوى الإباحي/العنيف (مزوّد التحليل: %s)", content_guard.cgc.provider_status()["label"])
     except Exception:
         logging.exception("تعذّر تهيئة نظام حماية المحتوى الإباحي/العنيف")
@@ -4661,10 +5765,11 @@ async def main():
 
     # أزرار التاغ الجماعي (يجب تسجيلها قبل المعالج العام للأزرار)
     app.add_handler(CallbackQueryHandler(tag_callback, pattern=r"^tag_"))
-    # أزرار لوحة الكلمات المحظورة الجديدة (fw_) تُسجَّل قبل المعالج العام للأزرار
-    app.add_handler(CallbackQueryHandler(moderation.moderation_callback, pattern=r"^fw_"))
-    # أزرار لوحة حماية المحتوى الإباحي/العنيف (cg_) تُسجَّل قبل المعالج العام للأزرار
-    app.add_handler(CallbackQueryHandler(content_guard.callback, pattern=r"^cg_"))
+    # أزرار لوحة الكلمات المحظورة الجديدة (fw_) تُسجَّل قبل المعالج العام مع فحص صلاحية RBAC
+    app.add_handler(CallbackQueryHandler(moderation_callback_guard, pattern=r"^fw_"))
+    # أزرار لوحة حماية المحتوى المرتبطة بمجموعة محددة G<id>|cg_... فقط (قبل المعالج العام).
+    # زر القائمة الرئيسية cg_menu غير المرتبط بمجموعة يمر عبر button_click ليختار المشرف المجموعة أولاً.
+    app.add_handler(CallbackQueryHandler(content_guard_scoped_callback, pattern=r"^G-?\d+\|cg_"))
     app.add_handler(CallbackQueryHandler(button_click))
 
     # تتبع إضافة/إخراج/ترقية البوت داخل المجموعات والقنوات (ميزة جديدة)
